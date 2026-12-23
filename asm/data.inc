@@ -110,8 +110,13 @@
                        db '2. Select a question from the list on the left.', 13, 10
                        db '3. Click the amber [Save Bookmark] button at the top.', 0
 
-  szUserAgent         db 'StackOverflowClient/2.2 (Win64; x64; PureASM)', 0
-  szApiBaseUrl        db 'https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance', 0
+  szUserAgent         db 'StackOverflowClient/2.3 (Win64; x64; fasm-modern-sdk)', 0
+  szEnvApiBase        db 'SO_API_BASE', 0
+  szEnvTestQuery      db 'SO_TEST_QUERY', 0
+  szEnvDumpOut        db 'SO_DUMP_OUT', 0
+  szEnvTestSite       db 'SO_TEST_SITE', 0
+  szDefaultApiBase    db 'https://api.stackexchange.com/2.3', 0
+  szApiSearchPath     db '/search/advanced?order=desc&sort=relevance', 0
   szSiteRuParam       db '&site=ru.stackoverflow', 0
   szSiteEnParam       db '&site=stackoverflow', 0
   szSiteRuOnly        db 'site=ru.stackoverflow', 0
@@ -120,13 +125,13 @@
   szApiSuffix         db '&pagesize=20&filter=withbody', 0
 
   ; Live Answers Endpoint
-  szApiAnsBase        db 'https://api.stackexchange.com/2.3/questions/', 0
+  szApiAnsPathPrefix  db '/questions/', 0
   szApiAnsPath        db '/answers?', 0
   szApiAnsFilter      db '&filter=withbody&order=desc&sort=votes&pagesize=1', 0
 
-    szAcceptedBadgeSub  db '[ACCEPTED SOLUTION]', 0
+  szAcceptedBadgeSub  db '[ACCEPTED SOLUTION]', 0
   szCodeBoxSub        db '[CODE]', 0
-szScorePrefix       db '+', 0
+  szScorePrefix       db '+', 0
   szAnsMidPrefix      db ' | ', 0
   szSolvedBadge       db '[SOLVED] ', 0
   szAnsSuffix         db ' ans | ', 0
@@ -170,7 +175,8 @@ szScorePrefix       db '+', 0
 
   ; JSON Keys
   szKeyItems          db '"items":[', 0
-  szKeyTitle          db '"title":"', 0
+  ; JSON keys (fasm-modern-sdk json_fast.inc)
+  szKeyTitle          db 'title', 0
   szKeyScore          db '"score":', 0
   szKeyAnswers        db '"answer_count":', 0
   szKeyViews          db '"view_count":', 0
@@ -181,6 +187,48 @@ szScorePrefix       db '+', 0
   szKeyQuota          db '"quota_remaining":', 0
   szKeyBody           db '"body":"', 0
   szKeyIsAccepted     db '"is_accepted":', 0
+  szKeyOwner          db 'owner', 0
+  szKeyDisplayName    db 'display_name', 0
+  szKeyTags           db 'tags', 0
+  szKeyBackoff        db 'backoff', 0
+  szKeyErrorMsg       db 'error_message', 0
+  szKeyQuotaMax       db 'quota_max', 0
+  szKeyItemsName      db 'items', 0
+  szKeyScoreName      db 'score', 0
+  szKeyAnsCntName     db 'answer_count', 0
+  szKeyViewsName      db 'view_count', 0
+  szKeyAnsweredName   db 'is_answered', 0
+  szKeyLinkName       db 'link', 0
+  szKeyQIdName        db 'question_id', 0
+  szKeyQuotaName      db 'quota_remaining', 0
+  szKeyBodyName       db 'body', 0
+  szKeyIsAcceptedName db 'is_accepted', 0
+  szReqHeaders        db 'User-Agent: StackOverflowSearchPro/2.3 (Win64; fasm-modern-sdk)', 13, 10, 0
+  szStatusBackoff     db 'API backoff active - waiting before next request (protecting daily quota).', 0
+  szStatusHttpErr     db 'API error: ', 0
+  szStatusOfflineFb   db 'Network unavailable - showing curated offline knowledge base.', 0
+  szStatusGzErr       db 'Failed to decompress API gzip response.', 0
+  szQuotaMid          db '/', 0
+  szQuotaTail         db ' | Live v2.3 (fasm-modern-sdk)', 0
+  szBmDelim           db '===SO_BM_ENTRY===', 13, 10, 0
+  szBmTitleTag        db 'TITLE: ', 0
+  szBmUrlTag          db 'URL: ', 0
+  szBmBodyTag         db 'BODY:', 13, 10, 0
+  szBmDup             db 'This question is already saved in bookmarks.txt.', 0
+  szBmLoadedPrefix    db 'Bookmarks | Loaded ', 0
+  szBmLoadedSuffix    db ' saved question(s) from bookmarks.txt', 0
+  szDumpPrefixQ       db 'QUOTA=', 0
+  szDumpPrefixS       db 'STATUS=', 0
+  szDumpPrefixC       db 'COUNT=', 0
+  szDumpPrefixB       db 'BACKOFF=', 0
+  szDumpPrefixE       db 'ERROR=', 0
+  szDumpPrefixItem    db 'ITEM|', 0
+  szDumpSep           db '|', 0
+  szDumpPrefixAns     db 'HAS_ANSWER=', 0
+  szSiteRuShort       db 'ru', 0
+  szHeaderTitle       db 'TITLE: ', 0
+  szHeaderLink        db 'URL: ', 0
+
 
   szCRLF              db 13, 10, 0
   szEmpty             db 0
@@ -189,7 +237,7 @@ szScorePrefix       db '+', 0
   szAboutList2        db '2. Real Live HTTPS API Search (StackExchange v2.3)', 0
   szAboutList3        db '3. Fluent Dark UI with Custom Rounded Controls', 0
   szAboutList4        db '4. Direct Windows Clipboard Integration', 0
-  szAboutList5        db '5. Built with FASM from C:\asm\hdd', 0
+  szAboutList5        db '5. Built with FASM Modern SDK (pure x64)', 0
 
   szWelcomeDetails    db '====================================================================', 13, 10
                       db '[SO] Welcome to Stack Overflow Search Pro (Native FASM x64)', 13, 10
@@ -216,7 +264,7 @@ szScorePrefix       db '+', 0
                       db 'Architecture:', 13, 10
                       db '  - Language: Pure x86-64 Flat Assembler (FASM)', 13, 10
                       db '  - Networking: WinINet HTTPS Direct Connection to StackExchange API v2.3', 13, 10
-                      db '  - Toolchain: C:\asm\hdd\FASM.EXE', 13, 10
+                      db '  - Toolchain: fasm-modern-sdk (zlib_fast/xml_fast/json_fast/net_https)', 13, 10
                       db '  - Target OS: Windows 10 / 11 (64-bit)', 13, 10
                       db '  - GUI Framework: Custom Owner-Drawn Rounded Fluent Controls', 13, 10
                       db '  - Manifest: Microsoft.Windows.Common-Controls 6.0 + PerMonitorV2 DPI', 13, 10, 13, 10
@@ -236,64 +284,64 @@ szScorePrefix       db '+', 0
   TOTAL_QUESTIONS = 7
 
   ; Question 0 (RU): Question 765398 from User's Screenshot uploaded_media_1!
-  q0_title    db 'Python 3.6 - установка MySQL (Windows)', 0
+  q0_title    db 'Python 3.6 - СѓСЃС‚Р°РЅРѕРІРєР° MySQL (Windows)', 0
   q0_tags     db 'mysql, python, python-3.x, python-3.6, mysqlconnector', 0
   q0_author   db 'XxX (693 rep)', 0
   q0_link     db 'https://ru.stackoverflow.com/questions/765398', 0
   q0_body     db '====================================================================', 13, 10
-              db 'Python 3.6 - установка MySQL (Windows)', 13, 10
+              db 'Python 3.6 - СѓСЃС‚Р°РЅРѕРІРєР° MySQL (Windows)', 13, 10
               db '====================================================================', 13, 10
               db 'Score: +0  |  Views: 654  |  Author: XxX (693 rep)  |  Dec 31, 2017', 13, 10
               db 'URL: https://ru.stackoverflow.com/questions/765398', 13, 10
               db 'Tags: [mysql] [python] [python-3.x] [python-3.6] [mysqlconnector]', 13, 10
               db '--------------------------------------------------------------------', 13, 10, 13, 10
               db 'QUESTION BODY:', 13, 10
-              db 'Здравствуйте!', 13, 10, 13, 10
-              db 'Вот уже несколько часов установить MySQL под Python 3.6, но столкнулся с рядом проблем.', 13, 10
-              db 'Перепробовал все предложенные решения на стаке, гитхабе и т.д., но всё равно не получается!', 13, 10, 13, 10
-              db 'Пробовал:', 13, 10
-              db '  * устанавливать MySQL с http://www.lfd.uci.edu/~gohlke/pythonlibs/#mysqlclient - не найден модуль __main__', 13, 10
-              db '  * устанавливать MySQLdb - fatal error C1083: Не удается открыть файл включение: config-win.h', 13, 10
-              db '  * easy_install MySQL-python - ошибка аналогична предыдущей', 13, 10
-              db '  * устанавливать TAlib', 13, 10
-              db '  * и т.д.', 13, 10, 13, 10
-              db 'Поможете?', 13, 10, 13, 10
+              db 'Р—РґСЂР°РІСЃС‚РІСѓР№С‚Рµ!', 13, 10, 13, 10
+              db 'Р’РѕС‚ СѓР¶Рµ РЅРµСЃРєРѕР»СЊРєРѕ С‡Р°СЃРѕРІ СѓСЃС‚Р°РЅРѕРІРёС‚СЊ MySQL РїРѕРґ Python 3.6, РЅРѕ СЃС‚РѕР»РєРЅСѓР»СЃСЏ СЃ СЂСЏРґРѕРј РїСЂРѕР±Р»РµРј.', 13, 10
+              db 'РџРµСЂРµРїСЂРѕР±РѕРІР°Р» РІСЃРµ РїСЂРµРґР»РѕР¶РµРЅРЅС‹Рµ СЂРµС€РµРЅРёСЏ РЅР° СЃС‚Р°РєРµ, РіРёС‚С…Р°Р±Рµ Рё С‚.Рґ., РЅРѕ РІСЃС‘ СЂР°РІРЅРѕ РЅРµ РїРѕР»СѓС‡Р°РµС‚СЃСЏ!', 13, 10, 13, 10
+              db 'РџСЂРѕР±РѕРІР°Р»:', 13, 10
+              db '  * СѓСЃС‚Р°РЅР°РІР»РёРІР°С‚СЊ MySQL СЃ http://www.lfd.uci.edu/~gohlke/pythonlibs/#mysqlclient - РЅРµ РЅР°Р№РґРµРЅ РјРѕРґСѓР»СЊ __main__', 13, 10
+              db '  * СѓСЃС‚Р°РЅР°РІР»РёРІР°С‚СЊ MySQLdb - fatal error C1083: РќРµ СѓРґР°РµС‚СЃСЏ РѕС‚РєСЂС‹С‚СЊ С„Р°Р№Р» РІРєР»СЋС‡РµРЅРёРµ: config-win.h', 13, 10
+              db '  * easy_install MySQL-python - РѕС€РёР±РєР° Р°РЅР°Р»РѕРіРёС‡РЅР° РїСЂРµРґС‹РґСѓС‰РµР№', 13, 10
+              db '  * СѓСЃС‚Р°РЅР°РІР»РёРІР°С‚СЊ TAlib', 13, 10
+              db '  * Рё С‚.Рґ.', 13, 10, 13, 10
+              db 'РџРѕРјРѕР¶РµС‚Рµ?', 13, 10, 13, 10
               db '====================================================================', 13, 10
               db '  ANSWERS (1)', 13, 10
               db '====================================================================', 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [ACCEPTED SOLUTION] Verified and accepted by the question author', 13, 10
               db '+------------------------------------------------------------------', 13, 10
-              db '| Answer #1  Score: +1  by Twiss (6,421 rep) • Dec 31, 2017', 13, 10
+              db '| Answer #1  Score: +1  by Twiss (6,421 rep) вЂў Dec 31, 2017', 13, 10
               db '+------------------------------------------------------------------', 13, 10
-              db 'Для того чтобы добавить библиотеку в [PyCharm] вам нужно в этом интерпретаторе', 13, 10
-              db 'зайти [Settings] -> ваш проект у меня это [Project: try] -> [Project Interpreter]', 13, 10
-              db 'или можно просто ввести в поиске [Settings] [Project Interpreter] там нажимаете [+]', 13, 10
-              db 'и добавляете библиотеку которая вам нужна.', 13, 10, 13, 10
+              db 'Р”Р»СЏ С‚РѕРіРѕ С‡С‚РѕР±С‹ РґРѕР±Р°РІРёС‚СЊ Р±РёР±Р»РёРѕС‚РµРєСѓ РІ [PyCharm] РІР°Рј РЅСѓР¶РЅРѕ РІ СЌС‚РѕРј РёРЅС‚РµСЂРїСЂРµС‚Р°С‚РѕСЂРµ', 13, 10
+              db 'Р·Р°Р№С‚Рё [Settings] -> РІР°С€ РїСЂРѕРµРєС‚ Сѓ РјРµРЅСЏ СЌС‚Рѕ [Project: try] -> [Project Interpreter]', 13, 10
+              db 'РёР»Рё РјРѕР¶РЅРѕ РїСЂРѕСЃС‚Рѕ РІРІРµСЃС‚Рё РІ РїРѕРёСЃРєРµ [Settings] [Project Interpreter] С‚Р°Рј РЅР°Р¶РёРјР°РµС‚Рµ [+]', 13, 10
+              db 'Рё РґРѕР±Р°РІР»СЏРµС‚Рµ Р±РёР±Р»РёРѕС‚РµРєСѓ РєРѕС‚РѕСЂР°СЏ РІР°Рј РЅСѓР¶РЅР°.', 13, 10, 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] PyCharm Settings & Pip Install                 [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| # Settings -> Project -> Project Interpreter -> [+] -> mysql-connector-python', 13, 10
-              db '| # Или через терминал:', 13, 10
+              db '| # РР»Рё С‡РµСЂРµР· С‚РµСЂРјРёРЅР°Р»:', 13, 10
               db '| pip install mysql-connector-python', 13, 10
               db '+------------------------------------------------------------------', 0
 
   ; Question 1 (RU): Question 1138328 from User's Screenshot uploaded_media_2!
-  q1_title    db 'Как запустить GridSearchCV на основе своей метрики оценки?', 0
-  q1_tags     db 'python, машинное-обучение, numpy, scikit-learn, классификация', 0
-  q1_author   db 'Анна Лебедева (505 rep)', 0
+  q1_title    db 'РљР°Рє Р·Р°РїСѓСЃС‚РёС‚СЊ GridSearchCV РЅР° РѕСЃРЅРѕРІРµ СЃРІРѕРµР№ РјРµС‚СЂРёРєРё РѕС†РµРЅРєРё?', 0
+  q1_tags     db 'python, РјР°С€РёРЅРЅРѕРµ-РѕР±СѓС‡РµРЅРёРµ, numpy, scikit-learn, РєР»Р°СЃСЃРёС„РёРєР°С†РёСЏ', 0
+  q1_author   db 'РђРЅРЅР° Р›РµР±РµРґРµРІР° (505 rep)', 0
   q1_link     db 'https://ru.stackoverflow.com/questions/1138328', 0
   q1_body     db '====================================================================', 13, 10
-              db 'Как запустить GridSearchCV на основе своей метрики оценки?', 13, 10
+              db 'РљР°Рє Р·Р°РїСѓСЃС‚РёС‚СЊ GridSearchCV РЅР° РѕСЃРЅРѕРІРµ СЃРІРѕРµР№ РјРµС‚СЂРёРєРё РѕС†РµРЅРєРё?', 13, 10
               db '====================================================================', 13, 10
-              db 'Score: +2  |  Views: 1,079  |  Author: Анна Лебедева (505 rep)  |  Jun 08, 2020', 13, 10
+              db 'Score: +2  |  Views: 1,079  |  Author: РђРЅРЅР° Р›РµР±РµРґРµРІР° (505 rep)  |  Jun 08, 2020', 13, 10
               db 'URL: https://ru.stackoverflow.com/questions/1138328', 13, 10
-              db 'Tags: [python] [машинное-обучение] [numpy] [scikit-learn] [классификация]', 13, 10
+              db 'Tags: [python] [РјР°С€РёРЅРЅРѕРµ-РѕР±СѓС‡РµРЅРёРµ] [numpy] [scikit-learn] [РєР»Р°СЃСЃРёС„РёРєР°С†РёСЏ]', 13, 10
               db '--------------------------------------------------------------------', 13, 10, 13, 10
               db 'QUESTION BODY:', 13, 10
-              db 'Двухклассовая классификация, [y] - цели, [x] - признаки, [weights] - веса.', 13, 10
-              db 'Собственная метрика - сумма положительных значений весов при совпадении прогноза с реальностью.', 13, 10, 13, 10
-              db 'Библиотеки:', 13, 10
+              db 'Р”РІСѓС…РєР»Р°СЃСЃРѕРІР°СЏ РєР»Р°СЃСЃРёС„РёРєР°С†РёСЏ, [y] - С†РµР»Рё, [x] - РїСЂРёР·РЅР°РєРё, [weights] - РІРµСЃР°.', 13, 10
+              db 'РЎРѕР±СЃС‚РІРµРЅРЅР°СЏ РјРµС‚СЂРёРєР° - СЃСѓРјРјР° РїРѕР»РѕР¶РёС‚РµР»СЊРЅС‹С… Р·РЅР°С‡РµРЅРёР№ РІРµСЃРѕРІ РїСЂРё СЃРѕРІРїР°РґРµРЅРёРё РїСЂРѕРіРЅРѕР·Р° СЃ СЂРµР°Р»СЊРЅРѕСЃС‚СЊСЋ.', 13, 10, 13, 10
+              db 'Р‘РёР±Р»РёРѕС‚РµРєРё:', 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Python                                         [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -304,7 +352,7 @@ szScorePrefix       db '+', 0
               db '| from sklearn.metrics import make_scorer', 13, 10
               db '| from sklearn.model_selection import GridSearchCV', 13, 10
               db '+------------------------------------------------------------------', 13, 10, 13, 10
-              db 'Данные:', 13, 10
+              db 'Р”Р°РЅРЅС‹Рµ:', 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Dataset Sample                                 [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -312,7 +360,7 @@ szScorePrefix       db '+', 0
               db '| y = np.random.randint(0, 2, size=(1000, 1))', 13, 10
               db '| weights = np.random.randint(-100, 100, size=(1000, 1))', 13, 10
               db '+------------------------------------------------------------------', 13, 10, 13, 10
-              db 'Своя Метрика:', 13, 10
+              db 'РЎРІРѕСЏ РњРµС‚СЂРёРєР°:', 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Custom Metric Scorer                           [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -322,7 +370,7 @@ szScorePrefix       db '+', 0
               db '| ', 13, 10
               db '| my_scorer = make_scorer(my_score_func, greater_is_better=True)', 13, 10
               db '+------------------------------------------------------------------', 13, 10, 13, 10
-              db 'Не получается настроить поиск по сетке на основе своей метрики.', 13, 10, 13, 10
+              db 'РќРµ РїРѕР»СѓС‡Р°РµС‚СЃСЏ РЅР°СЃС‚СЂРѕРёС‚СЊ РїРѕРёСЃРє РїРѕ СЃРµС‚РєРµ РЅР° РѕСЃРЅРѕРІРµ СЃРІРѕРµР№ РјРµС‚СЂРёРєРё.', 13, 10, 13, 10
               db '====================================================================', 13, 10
               db '  ANSWERS (1)', 13, 10
               db '====================================================================', 13, 10
@@ -331,7 +379,7 @@ szScorePrefix       db '+', 0
               db '+------------------------------------------------------------------', 13, 10
               db '| Answer #1  Score: +3  by MaxU - stand with Ukraine (82k rep)', 13, 10
               db '+------------------------------------------------------------------', 13, 10
-              db 'Используйте make_scorer с параметром greater_is_better=True и передайте веса:', 13, 10, 13, 10
+              db 'РСЃРїРѕР»СЊР·СѓР№С‚Рµ make_scorer СЃ РїР°СЂР°РјРµС‚СЂРѕРј greater_is_better=True Рё РїРµСЂРµРґР°Р№С‚Рµ РІРµСЃР°:', 13, 10, 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Solution Code                                  [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -344,20 +392,20 @@ szScorePrefix       db '+', 0
               db '+------------------------------------------------------------------', 0
 
   ; Question 2 (RU): Question 1085791 from User's Screenshot uploaded_media_0!
-  q2_title    db 'При установке npm install talib выдает кучу ошибок', 0
+  q2_title    db 'РџСЂРё СѓСЃС‚Р°РЅРѕРІРєРµ npm install talib РІС‹РґР°РµС‚ РєСѓС‡Сѓ РѕС€РёР±РѕРє', 0
   q2_tags     db 'linux, ubuntu, npm, node.js, talib', 0
   q2_author   db 'linux ubuntu (120 rep)', 0
   q2_link     db 'https://ru.stackoverflow.com/questions/1085791', 0
   q2_body     db '====================================================================', 13, 10
-              db 'При установке npm install talib выдает кучу ошибок', 13, 10
+              db 'РџСЂРё СѓСЃС‚Р°РЅРѕРІРєРµ npm install talib РІС‹РґР°РµС‚ РєСѓС‡Сѓ РѕС€РёР±РѕРє', 13, 10
               db '====================================================================', 13, 10
               db 'Score: +0  |  Views: 84  |  Author: linux ubuntu  |  Answers: 1', 13, 10
               db 'URL: https://ru.stackoverflow.com/questions/1085791', 13, 10
               db 'Tags: [linux] [ubuntu] [npm] [node.js] [talib]', 13, 10
               db '--------------------------------------------------------------------', 13, 10, 13, 10
               db 'QUESTION BODY:', 13, 10
-              db 'Всем привет. Я пытаюсь установить npm install или npm install talib мне выдает кучу ошибок.', 13, 10
-              db 'Пытаюсь собрать проект, но сборка прерывается на компиляции ta-lib.', 13, 10, 13, 10
+              db 'Р’СЃРµРј РїСЂРёРІРµС‚. РЇ РїС‹С‚Р°СЋСЃСЊ СѓСЃС‚Р°РЅРѕРІРёС‚СЊ npm install РёР»Рё npm install talib РјРЅРµ РІС‹РґР°РµС‚ РєСѓС‡Сѓ РѕС€РёР±РѕРє.', 13, 10
+              db 'РџС‹С‚Р°СЋСЃСЊ СЃРѕР±СЂР°С‚СЊ РїСЂРѕРµРєС‚, РЅРѕ СЃР±РѕСЂРєР° РїСЂРµСЂС‹РІР°РµС‚СЃСЏ РЅР° РєРѕРјРїРёР»СЏС†РёРё ta-lib.', 13, 10, 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Build Error Log                                [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -373,8 +421,8 @@ szScorePrefix       db '+', 0
               db '+------------------------------------------------------------------', 13, 10
               db '| Answer #1  Score: +1  by DevOpsGuy (4,120 rep)', 13, 10
               db '+------------------------------------------------------------------', 13, 10
-              db 'Пакет npm [talib] требует предварительно установленную в системе Си-библиотеку TA-Lib.', 13, 10
-              db 'Скомпилируйте и установите библиотеку из исходников:', 13, 10, 13, 10
+              db 'РџР°РєРµС‚ npm [talib] С‚СЂРµР±СѓРµС‚ РїСЂРµРґРІР°СЂРёС‚РµР»СЊРЅРѕ СѓСЃС‚Р°РЅРѕРІР»РµРЅРЅСѓСЋ РІ СЃРёСЃС‚РµРјРµ РЎРё-Р±РёР±Р»РёРѕС‚РµРєСѓ TA-Lib.', 13, 10
+              db 'РЎРєРѕРјРїРёР»РёСЂСѓР№С‚Рµ Рё СѓСЃС‚Р°РЅРѕРІРёС‚Рµ Р±РёР±Р»РёРѕС‚РµРєСѓ РёР· РёСЃС…РѕРґРЅРёРєРѕРІ:', 13, 10, 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Bash Commands                                  [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -386,20 +434,20 @@ szScorePrefix       db '+', 0
               db '+------------------------------------------------------------------', 0
 
   ; Question 3 (RU): Question 1546070 from User's Screenshot uploaded_media_0!
-  q3_title    db '(python) Не удается создать спот ордер через api binance', 0
-  q3_tags     db 'python, api, бот, binance, orders', 0
+  q3_title    db '(python) РќРµ СѓРґР°РµС‚СЃСЏ СЃРѕР·РґР°С‚СЊ СЃРїРѕС‚ РѕСЂРґРµСЂ С‡РµСЂРµР· api binance', 0
+  q3_tags     db 'python, api, Р±РѕС‚, binance, orders', 0
   q3_author   db 'ugly ugly (85 rep)', 0
   q3_link     db 'https://ru.stackoverflow.com/questions/1546070', 0
   q3_body     db '====================================================================', 13, 10
-              db '(python) Не удается создать спот ордер через api binance', 13, 10
+              db '(python) РќРµ СѓРґР°РµС‚СЃСЏ СЃРѕР·РґР°С‚СЊ СЃРїРѕС‚ РѕСЂРґРµСЂ С‡РµСЂРµР· api binance', 13, 10
               db '====================================================================', 13, 10
               db 'Score: +0  |  Views: 116  |  Author: ugly ugly  |  Answers: 1', 13, 10
               db 'URL: https://ru.stackoverflow.com/questions/1546070', 13, 10
-              db 'Tags: [python] [api] [бот] [binance] [orders]', 13, 10
+              db 'Tags: [python] [api] [Р±РѕС‚] [binance] [orders]', 13, 10
               db '--------------------------------------------------------------------', 13, 10, 13, 10
               db 'QUESTION BODY:', 13, 10
-              db 'Баланс есть, ошибок в логах нет. Как только rsi превышает порог ордер создается,', 13, 10
-              db 'и вообще ничего не происходит...', 13, 10, 13, 10
+              db 'Р‘Р°Р»Р°РЅСЃ РµСЃС‚СЊ, РѕС€РёР±РѕРє РІ Р»РѕРіР°С… РЅРµС‚. РљР°Рє С‚РѕР»СЊРєРѕ rsi РїСЂРµРІС‹С€Р°РµС‚ РїРѕСЂРѕРі РѕСЂРґРµСЂ СЃРѕР·РґР°РµС‚СЃСЏ,', 13, 10
+              db 'Рё РІРѕРѕР±С‰Рµ РЅРёС‡РµРіРѕ РЅРµ РїСЂРѕРёСЃС…РѕРґРёС‚...', 13, 10, 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Binance API Code                               [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10
@@ -413,8 +461,8 @@ szScorePrefix       db '+', 0
               db '+------------------------------------------------------------------', 13, 10
               db '| Answer #1  Score: +2  by CryptoDev (15k rep)', 13, 10
               db '+------------------------------------------------------------------', 13, 10
-              db 'На бирже Binance действуют фильтры LOT_SIZE и MIN_NOTIONAL. Количество должно', 13, 10
-              db 'быть строго кратно шагу stepSize:', 13, 10, 13, 10
+              db 'РќР° Р±РёСЂР¶Рµ Binance РґРµР№СЃС‚РІСѓСЋС‚ С„РёР»СЊС‚СЂС‹ LOT_SIZE Рё MIN_NOTIONAL. РљРѕР»РёС‡РµСЃС‚РІРѕ РґРѕР»Р¶РЅРѕ', 13, 10
+              db 'Р±С‹С‚СЊ СЃС‚СЂРѕРіРѕ РєСЂР°С‚РЅРѕ С€Р°РіСѓ stepSize:', 13, 10, 13, 10
               db '+------------------------------------------------------------------', 13, 10
               db '| [CODE] Fix: Step Size Rounding                        [Copy Code]', 13, 10
               db '+------------------------------------------------------------------', 13, 10

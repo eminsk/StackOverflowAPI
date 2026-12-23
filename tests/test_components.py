@@ -24,11 +24,52 @@ from src.utils.highlighter import (
 
 class TestStackOverflow(unittest.TestCase):
     def test_api_client(self):
-        api = StackOverflowAPI()
-        res = api.search_questions("python json", language="English", pagesize=2)
-        self.assertIn("items", res)
-        self.assertTrue(len(res["items"]) > 0)
-        self.assertIsNotNone(api.last_quota_remaining)
+        import gzip
+        import http.server
+        import json
+        import threading
+
+        payload = {
+            "items": [
+                {
+                    "question_id": 765398,
+                    "title": "Python JSON test",
+                    "score": 42,
+                    "answer_count": 1,
+                    "is_answered": True,
+                }
+            ],
+            "quota_remaining": 299,
+            "quota_max": 300,
+        }
+        gz_body = gzip.compress(json.dumps(payload).encode("utf-8"))
+
+        class _MockHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz_body)))
+                self.end_headers()
+                self.wfile.write(gz_body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _MockHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            api = StackOverflowAPI()
+            api.BASE_URL = f"http://127.0.0.1:{port}/2.3"
+            res = api.search_questions("python json", language="English", pagesize=2)
+            self.assertIn("items", res)
+            self.assertEqual(len(res["items"]), 1)
+            self.assertEqual(api.last_quota_remaining, 299)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_html_parsing_and_inline_segments(self):
         sample_html = (

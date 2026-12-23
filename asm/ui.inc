@@ -76,6 +76,8 @@ proc WindowProc uses rbx rsi rdi, hwnd, wmsg, wparam, lparam
 
 .wm_drawitem:
         mov     rcx, [lparam]
+        test    rcx, rcx
+        jz      .finish
         mov     eax, dword [rcx + 4]    ; CtlID
         cmp     eax, IDC_LIST_QUESTIONS
         je      .draw_qcard
@@ -297,6 +299,7 @@ proc WindowProc uses rbx rsi rdi, hwnd, wmsg, wparam, lparam
         invoke  DeleteObject, [hBrushInput]
         invoke  DeleteObject, [hFontUI]
         invoke  DeleteObject, [hFontBold]
+        invoke  DeleteObject, [hFontBadge]
         invoke  DeleteObject, [hFontTitle]
         invoke  DeleteObject, [hFontMono]
 
@@ -813,12 +816,18 @@ proc DrawQuestionCard uses rbx rsi rdi
         invoke  DeleteObject, [hPenBorder]
         invoke  DeleteObject, [hBrushCard]
 
-        ; 4. Retrieve Question Details
+        ; 4. Retrieve Question Details (handles Live=1, Bookmarks=2, Offline=0)
         cmp     [isLiveMode], 1
-        jne     .get_offline_data
+        je      .get_live_data
+        cmp     [isLiveMode], 2
+        je      .get_bm_data
+        jmp     .get_offline_data
 
-        mov     eax, [itemID]
-        cmp     eax, MAX_LIVE_ITEMS
+.get_live_data:
+        invoke  SendMessage, [hListQuestions], LB_GETITEMDATA, [itemID], 0
+        cmp     rax, -1
+        je      .card_exit
+        cmp     rax, MAX_LIVE_ITEMS
         jge     .card_exit
         imul    rax, sizeof.LIVE_QUESTION
         lea     rbx, [liveDb + rax]
@@ -834,6 +843,24 @@ proc DrawQuestionCard uses rbx rsi rdi
         lea     rax, [rbx + LIVE_QUESTION.szTitle]
         mov     [pTitleStr], rax
         lea     rax, [rbx + LIVE_QUESTION.szAuthor]
+        mov     [pAuthorStr], rax
+        jmp     .have_card_data
+
+.get_bm_data:
+        invoke  SendMessage, [hListQuestions], LB_GETITEMDATA, [itemID], 0
+        cmp     rax, -1
+        je      .card_exit
+        cmp     eax, [bmCount]
+        jge     .card_exit
+        imul    rax, sizeof.BM_ITEM
+        lea     rbx, [bmDb + rax]
+        mov     [numScore], 0
+        mov     [numAns], 0
+        mov     [numViews], 0
+        mov     [isAnswered], 0
+        lea     rax, [rbx + BM_ITEM.szTitle]
+        mov     [pTitleStr], rax
+        lea     rax, [szBookmarkHeader]
         mov     [pAuthorStr], rax
         jmp     .have_card_data
 
@@ -994,9 +1021,11 @@ proc DrawQuestionCard uses rbx rsi rdi
         add     eax, 24
         mov     dword [rcBox.bottom], eax
         lea     r9, [rcBox]
-        invoke  DrawText, [hDC], [pAuthorStr], -1, r9, DT_RIGHT or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS
+        invoke  MultiByteToWideChar, 65001, 0, [pAuthorStr], -1, wWordBuf, 500
+        lea     r9, [rcBox]
+        invoke  DrawTextW, [hDC], wWordBuf, -1, r9, DT_RIGHT or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS
 
-        ; 9. Draw Row 2 & 3: Multi-Line Bold Question Title
+        ; 9. Draw Row 2 & 3: Multi-Line Bold Question Title (UTF-8 -> UTF-16)
         invoke  SelectObject, [hDC], [hFontBold]
         cmp     [isSelected], 1
         jne     @f
@@ -1018,8 +1047,9 @@ proc DrawQuestionCard uses rbx rsi rdi
         mov     eax, [cardBottom]
         sub     eax, 4
         mov     dword [rcBox.bottom], eax
+        invoke  MultiByteToWideChar, 65001, 0, [pTitleStr], -1, wWordBuf, 500
         lea     r9, [rcBox]
-        invoke  DrawText, [hDC], [pTitleStr], -1, r9, DT_LEFT or DT_WORDBREAK or DT_END_ELLIPSIS or DT_NOPREFIX
+        invoke  DrawTextW, [hDC], wWordBuf, -1, r9, DT_LEFT or DT_WORDBREAK or DT_END_ELLIPSIS or DT_NOPREFIX
 
 .card_exit:
         ret
@@ -1311,37 +1341,171 @@ proc LayoutControls
 endp
 
 ; ------------------------------------------------------------------------------
-; Show Bookmarks Tab
+; Show Bookmarks Tab — actually parses structured entries from bookmarks.txt!
 ; ------------------------------------------------------------------------------
-proc ShowBookmarksTab
+proc ShowBookmarksTab uses rbx rsi rdi r12
         invoke  SendMessage, [hListQuestions], LB_RESETCONTENT, 0, 0
         mov     [matchCount], 0
-        mov     [isLiveMode], 0
+        mov     [bmCount], 0
+        mov     [isLiveMode], 2
 
-        ; Try to read bookmarks.txt
         invoke  CreateFile, szBookmarkFile, 80000000h, 1, NULL, 3, 80h, NULL
         cmp     rax, -1
         je      .no_bookmarks
         mov     [hBmFile], rax
 
-        invoke  ReadFile, [hBmFile], netBuffer, 16384, bytesRead, NULL
+        invoke  ReadFile, [hBmFile], bmFileBuf, 524280, bytesRead, NULL
         invoke  CloseHandle, [hBmFile]
 
-        cmp     [bytesRead], 0
+        mov     eax, [bytesRead]
+        test    eax, eax
         jle     .no_bookmarks
+        mov     byte [bmFileBuf + rax], 0
 
-        ; Add items from bookmarks.txt
-        invoke  SendMessage, [hListQuestions], LB_ADDSTRING, 0, szBookmarkHeader
-        invoke  SendMessage, [hListQuestions], LB_SETITEMDATA, 0, 0
+        ; Parse entries separated by szBmDelim ('===SO_BM_ENTRY===')
+        lea     rsi, [bmFileBuf]
+.bm_next:
+        cmp     [bmCount], MAX_BM_ITEMS
+        jge     .bm_done
+        lea     rdi, [szBmDelim]
+        call    FindSubStr
+        test    rax, rax
+        jz      .bm_done
+        add     rax, 19                 ; skip "===SO_BM_ENTRY===\r\n"
+        mov     rsi, rax
+
+        ; Calculate BM_ITEM destination pointer in rbx
+        mov     eax, [bmCount]
+        imul    rax, sizeof.BM_ITEM
+        lea     rbx, [bmDb + rax]
+        mov     byte [rbx + BM_ITEM.szTitle], 0
+        mov     byte [rbx + BM_ITEM.szLink], 0
+        mov     byte [rbx + BM_ITEM.szDetails], 0
+
+        ; Find next delimiter (or end of buffer) as upper bound in r12
+        push    rsi
+        lea     rdi, [szBmDelim]
+        call    FindSubStr
+        mov     r12, rax
+        pop     rsi
+
+        ; Parse TITLE: line
+        cmp     dword [rsi], 'TITL'
+        jne     .bm_chk_url
+        add     rsi, 7
+        lea     rdi, [rbx + BM_ITEM.szTitle]
+        mov     ecx, 250
+.bm_t_cp:
+        lodsb
+        test    al, al
+        jz      .bm_t_end
+        cmp     al, 13
+        je      .bm_t_skipnl
+        cmp     al, 10
+        je      .bm_t_end
+        test    ecx, ecx
+        jz      .bm_t_cp
+        stosb
+        dec     ecx
+        jmp     .bm_t_cp
+.bm_t_skipnl:
+        cmp     byte [rsi], 10
+        jne     .bm_t_end
+        inc     rsi
+.bm_t_end:
+        mov     byte [rdi], 0
+
+.bm_chk_url:
+        cmp     dword [rsi], 'URL:'
+        jne     .bm_chk_body
+        add     rsi, 5
+        lea     rdi, [rbx + BM_ITEM.szLink]
+        mov     ecx, 1020
+.bm_u_cp:
+        lodsb
+        test    al, al
+        jz      .bm_u_end
+        cmp     al, 13
+        je      .bm_u_skipnl
+        cmp     al, 10
+        je      .bm_u_end
+        test    ecx, ecx
+        jz      .bm_u_cp
+        stosb
+        dec     ecx
+        jmp     .bm_u_cp
+.bm_u_skipnl:
+        cmp     byte [rsi], 10
+        jne     .bm_u_end
+        inc     rsi
+.bm_u_end:
+        mov     byte [rdi], 0
+
+.bm_chk_body:
+        cmp     dword [rsi], 'BODY'
+        jne     .bm_copy_body
+        add     rsi, 7
+.bm_copy_body:
+        lea     rdi, [rbx + BM_ITEM.szDetails]
+        mov     ecx, BM_DETAILS_CAP - 4
+.bm_b_cp:
+        test    r12, r12
+        jz      .bm_b_chknul
+        cmp     rsi, r12
+        jae     .bm_b_end
+.bm_b_chknul:
+        lodsb
+        test    al, al
+        jz      .bm_b_end
+        test    ecx, ecx
+        jz      .bm_b_cp
+        stosb
+        dec     ecx
+        jmp     .bm_b_cp
+.bm_b_end:
+        mov     byte [rdi], 0
+
+        ; Fallback title if empty
+        cmp     byte [rbx + BM_ITEM.szTitle], 0
+        jne     @f
+        lea     rdi, [rbx + BM_ITEM.szTitle]
+        lea     rsi, [szBookmarkHeader]
+        mov     edx, 250
+        call    StrCopyBound
+@@:
+        lea     rax, [rbx + BM_ITEM.szTitle]
+        invoke  SendMessage, [hListQuestions], LB_ADDSTRING, 0, rax
+        mov     rdi, rax
+        mov     eax, [bmCount]
+        invoke  SendMessage, [hListQuestions], LB_SETITEMDATA, rdi, rax
+        inc     [bmCount]
         inc     [matchCount]
+        test    r12, r12
+        jz      .bm_done
+        mov     rsi, r12
+        jmp     .bm_next
 
-        invoke  SetWindowText, [hEditDetails], szBookmarkDetails
-        invoke  SetWindowText, [hStatusBar], szStatusSavedBm
+.bm_done:
+        cmp     [bmCount], 0
+        jle     .no_bookmarks
+        invoke  SendMessage, [hListQuestions], LB_SETCURSEL, 0, 0
+        call    OnQuestionSelected
+        lea     rdi, [statusBuf]
+        lea     r12, [statusBuf + 500]
+        mov     byte [rdi], 0
+        lea     rsi, [szBmLoadedPrefix]
+        call    StrCatLim
+        mov     eax, [bmCount]
+        call    AppendNumberLim
+        lea     rsi, [szBmLoadedSuffix]
+        call    StrCatLim
+        invoke  SetWindowText, [hStatusBar], statusBuf
         ret
 
 .no_bookmarks:
-        invoke  SendMessage, [hListQuestions], LB_ADDSTRING, 0, szNoBookmarksItem
-        invoke  SetWindowText, [hEditDetails], szNoBookmarksDetails
+        mov     [selectedQIndex], -1
+        lea     rcx, [szNoBookmarksDetails]
+        call    RenderDetailsRich
         invoke  SetWindowText, [hStatusBar], szStatusNoBookmarks
         ret
 endp
@@ -1451,7 +1615,7 @@ proc RichAppendAnsi uses rbx rsi rdi r12
         mov     [pSize], r10d
         mov     [bBold], r11d
 
-        invoke  MultiByteToWideChar, 1251, 0, [pAnsi], -1, wstrBuf, 16384
+        invoke  MultiByteToWideChar, 65001, 0, [pAnsi], -1, wstrBuf, 16384
 
         lea     rcx, [wstrBuf]
         mov     edx, [tColor]
@@ -1972,8 +2136,14 @@ proc OnQuestionSelected
         mov     [selectedQIndex], rax
 
         cmp     [isLiveMode], 1
-        jne     .offline_selected
+        je      .live_selected
+        cmp     [isLiveMode], 2
+        je      .bm_selected
+        jmp     .offline_selected
 
+.live_selected:
+        cmp     rax, MAX_LIVE_ITEMS
+        jge     .done
         ; Live database item
         imul    rax, sizeof.LIVE_QUESTION
         lea     rsi, [liveDb + rax]
@@ -1995,19 +2165,15 @@ proc OnQuestionSelected
         test    edx, edx
         jz      .ans_already_loaded
 
-        ; Call FetchLiveAnswer with shadow space for x64 ABI
-        sub     rsp, 32
         mov     ecx, edx
         lea     rdx, [rsi + LIVE_QUESTION.szDetails]
         call    FetchLiveAnswer
-        add     rsp, 32
 
         mov     rax, [selectedQIndex]
         imul    rax, sizeof.LIVE_QUESTION
         lea     rsi, [liveDb + rax]
         mov     dword [rsi + LIVE_QUESTION.bAnsLoaded], 1
 
-        ; Update Details with Question + Answers in RichEdit
         lea     rcx, [rsi + LIVE_QUESTION.szDetails]
         call    RenderDetailsRich
 
@@ -2015,7 +2181,21 @@ proc OnQuestionSelected
         invoke  SetWindowText, [hStatusBar], szStatusLoaded
         ret
 
+.bm_selected:
+        cmp     eax, [bmCount]
+        jge     .done
+        imul    rax, sizeof.BM_ITEM
+        lea     rsi, [bmDb + rax]
+        lea     rax, [rsi + BM_ITEM.szLink]
+        mov     [currentLinkPtr], rax
+        lea     rcx, [rsi + BM_ITEM.szDetails]
+        call    RenderDetailsRich
+        invoke  SetWindowText, [hStatusBar], szStatusLoaded
+        ret
+
 .offline_selected:
+        cmp     rax, TOTAL_QUESTIONS
+        jge     .done
         imul    rax, sizeof.QUESTION_ITEM
         lea     rsi, [qDatabase + rax]
 
@@ -2195,7 +2375,13 @@ proc UpdateStatusCount
         mov     eax, [quotaRemaining]
         call    AppendNumber
 
-        lea     rsi, [szQuotaSuffix]
+        lea     rsi, [szQuotaMid]
+        call    StrCat
+
+        mov     eax, [quotaMax]
+        call    AppendNumber
+
+        lea     rsi, [szQuotaTail]
         call    StrCat
 
         invoke  SetWindowText, [hStatusBar], statusBuf

@@ -56,6 +56,7 @@ DWMWA_USE_IMMERSIVE_DARK_MODE    = 20
 DWMWA_USE_IMMERSIVE_DARK_MODE_10 = 19
 
 CF_TEXT             = 1
+CF_UNICODETEXT      = 13
 GMEM_MOVEABLE       = 2
 
 ; ------------------------------------------------------------------------------
@@ -96,14 +97,8 @@ IDC_EDIT_DETAILS    = 2006
 IDC_STATUS_BAR      = 2012
 
 ; ------------------------------------------------------------------------------
-; Color Palette Constants (BGR format for Win32 GDI)
-; ------------------------------------------------------------------------------
-COLOR_DEEP_DARK_BG  = 0017110Eh     ; #0E1117
-COLOR_PANEL_SURFACE = 00261B16h     ; #161B26
-COLOR_CARD_BG       = 002C201Ah     ; #1A202C
-COLOR_INPUT_BG      = 00221611h     ; #111622
-COLOR_SO_ORANGE     = 002480F4h     ; #F48024 Stack Overflow Orange
-COLOR_SO_ORANGE_BRD = 003C92FBh
+; Color Palette Constants — inherited from fasm-modern-sdk ui_fluent.inc
+; Extra button accents not defined in ui_fluent.inc:
 COLOR_BLUE_BTN      = 00EB6325h     ; #2563EB
 COLOR_BLUE_BORDER   = 00F6823Bh
 COLOR_EMERALD_BTN   = 00699605h     ; #059669
@@ -131,6 +126,7 @@ struct QUESTION_ITEM
 ends
 
 MAX_LIVE_ITEMS = 30
+LIVE_DETAILS_CAP = 32768
 struct LIVE_QUESTION
   dwId        dd ?
   dwScore     dd ?
@@ -142,7 +138,15 @@ struct LIVE_QUESTION
   szTags      rb 256
   szAuthor    rb 128
   szLink      rb 1024
-  szDetails   rb 16384
+  szDetails   rb LIVE_DETAILS_CAP
+ends
+
+MAX_BM_ITEMS = 32
+BM_DETAILS_CAP = 16384
+struct BM_ITEM
+  szTitle     rb 256
+  szLink      rb 1024
+  szDetails   rb BM_DETAILS_CAP
 ends
 
 ; ------------------------------------------------------------------------------

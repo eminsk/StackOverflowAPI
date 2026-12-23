@@ -69,9 +69,17 @@
   targetLang      dd 1
   matchCount      dd 0
   isLiveMode      dd 1
-  quotaRemaining  dd 280
+  quotaRemaining  dd 300
+  quotaMax        dd 300
+  backoffSecs     dd 0
+  backoffUntil    dq 0
+  httpStatus      dd 0
+  lastTab         dd -1
   selectedQIndex  dq -1
   currentLinkPtr  dq 0
+  bmCount         dd 0
+  rawRespLen      dq 0
+  decompRespLen   dq 0
 
   winW            dd ?
   winH            dd ?
@@ -86,7 +94,7 @@
   rcClient        RECT
   psPaint         rb 72
 
-  ; Network buffers
+  ; Network buffers (0 bytes on disk in PE .bss)
   align 16
   hInternet       dq ?
   hUrl            dq ?
@@ -99,21 +107,31 @@
   pAfterTitle     dq ?
   savedChar       db ?
 
+  apiBaseBuf      rb 256
+  lastQueryBuf    rb 256
+  dumpPathBuf     rb 512
+  testSiteBuf     rb 32
+  errMsgBuf       rb 512
   szSearchBuf     rb 256
-  apiUrlBuf       rb 1024
-  statusBuf       rb 512
+  apiUrlBuf       rb 2048
+  statusBuf       rb 1024
   numBuf          rb 32
   ansAuthorBuf    rb 128
   itemDisplayBuf  rb 512
-  utf8Tmp         rb 32768
+  utf8Tmp         rb 65536
   wideTmp         rw 32768
+  wideSearchBuf   rw 256
 
-  ; 128 KB Net Buffer for JSON response
+  ; 512 KB raw + 1 MB decompressed JSON response buffers
   align 16
-  netBuffer       rb 131072
-  ansNetBuf       rb 65536
-  bodyTmp         rb 32768
-  ansTmp          rb 32768
+  netRawBuf       rb 524288
+  netBuffer       rb 1048576
+  ansRawBuf       rb 262144
+  ansNetBuf       rb 524288
+  bodyTmp         rb 65536
+  ansTmp          rb 65536
+  bmFileBuf       rb 524288
+  dumpBuf         rb 65536
 
   pBodyKey        dq ?
   pQIdKey         dq ?
@@ -125,6 +143,10 @@
   ; Array of 30 LIVE_QUESTION structures
   align 16
   liveDb          rb sizeof.LIVE_QUESTION * MAX_LIVE_ITEMS
+
+  ; Array of 32 BM_ITEM structures (parsed bookmarks.txt)
+  align 16
+  bmDb            rb sizeof.BM_ITEM * MAX_BM_ITEMS
 
   ; Code Snippet extraction buffers for 1-click clipboard copy
   align 16

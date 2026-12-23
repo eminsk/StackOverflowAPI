@@ -1,61 +1,320 @@
 ; ==============================================================================
-; Stack Overflow Search Pro (FASM x64) - Network Engine & HTML/JSON Formatter
+; Stack Overflow Search Pro (FASM x64) - SDK Network, JSON & HTML Engine
 ; Modular component: network.inc
+; Powered by fasm-modern-sdk:
+;   - net_https.inc (HttpGetEx, HttpMaybeGunzip)
+;   - zlib_fast.inc (FasmZlibInflateGzip)
+;   - json_fast.inc (JsonFindKey, JsonArrayFirst, JsonArrayNext, JsonGetStr/Int/Bool, JsonCopyStrVal)
+;   - xml_fast.inc  (FasmXmlDecodeEntity)
+; Full UTF-8 internal representation, strict bounds checking, quota & backoff guard.
 ; ==============================================================================
 
 ; ------------------------------------------------------------------------------
-; REAL LIVE API SEARCH via HTTPS (WININET.DLL)
-; Connects to https://api.stackexchange.com/2.3/search/advanced
-; Automatically switches between Stack Overflow and ru.stackoverflow
-; Retrieves Questions with full body HTML (filter=withbody)
+; Initialize apiBaseBuf from SO_API_BASE env var or default StackExchange v2.3 URL
+; ------------------------------------------------------------------------------
+proc InitApiBase uses rsi rdi
+        lea     rcx, [szEnvApiBase]
+        lea     rdx, [apiBaseBuf]
+        mov     r8d, 250
+        invoke  GetEnvironmentVariableA, rcx, rdx, r8d
+        test    eax, eax
+        jnz     .strip_slash
+        lea     rdi, [apiBaseBuf]
+        lea     rsi, [szDefaultApiBase]
+        mov     edx, 255
+        call    StrCopyBound
+        ret
+
+.strip_slash:
+        lea     rdi, [apiBaseBuf]
+        mov     ecx, eax
+.ss_loop:
+        test    ecx, ecx
+        jz      .ss_done
+        dec     ecx
+        cmp     byte [rdi + rcx], '/'
+        jne     .ss_done
+        mov     byte [rdi + rcx], 0
+        jmp     .ss_loop
+.ss_done:
+        ret
+endp
+
+; ------------------------------------------------------------------------------
+; Headless Offline Test Entrypoint (ONLY runs when SO_DUMP_OUT env var is set)
+; Performs search using SO_API_BASE + SO_TEST_QUERY (+ optional SO_TEST_SITE=ru),
+; optionally fetches answer for item 0, writes UTF-8 summary to SO_DUMP_OUT.
+; ------------------------------------------------------------------------------
+proc RunHeadlessTest uses rbx rsi rdi r12
+        ; Read SO_TEST_SITE ("ru" -> tab 1, else tab 0)
+        mov     [currentTab], 0
+        lea     rcx, [szEnvTestSite]
+        lea     rdx, [testSiteBuf]
+        mov     r8d, 30
+        invoke  GetEnvironmentVariableA, rcx, rdx, r8d
+        test    eax, eax
+        jz      @f
+        cmp     word [testSiteBuf], 'ru'
+        jne     @f
+        mov     [currentTab], 1
+@@:
+        ; Read SO_TEST_QUERY as UTF-16 -> UTF-8 (locale-independent!)
+        mov     byte [szSearchBuf], 0
+        invoke  MultiByteToWideChar, 65001, 0, szEnvTestQuery, -1, wideTmp, 250
+        invoke  GetEnvironmentVariableW, wideTmp, wideSearchBuf, 250
+        test    eax, eax
+        jz      @f
+        invoke  WideCharToMultiByte, 65001, 0, wideSearchBuf, -1, szSearchBuf, 250, NULL, NULL
+@@:
+
+        ; Execute live request against SO_API_BASE (GUI handles are NULL -> guarded!)
+        call    ExecuteLiveRequest
+
+        ; If we got items and item 0 has answers, fetch its answer too
+        cmp     [matchCount], 0
+        jle     .write_dump
+        lea     rbx, [liveDb]
+        cmp     dword [rbx + LIVE_QUESTION.dwAnswers], 0
+        jle     .write_dump
+        cmp     dword [rbx + LIVE_QUESTION.dwId], 0
+        jle     .write_dump
+        cmp     [backoffSecs], 0
+        jg      .write_dump
+        mov     ecx, [rbx + LIVE_QUESTION.dwId]
+        lea     rdx, [rbx + LIVE_QUESTION.szDetails]
+        call    FetchLiveAnswer
+        mov     dword [rbx + LIVE_QUESTION.bAnsLoaded], 1
+
+.write_dump:
+        lea     rdi, [dumpBuf]
+        lea     r12, [dumpBuf + 65500]
+        mov     byte [rdi], 0
+
+        ; STATUS=<code>\r\n
+        lea     rsi, [szDumpPrefixS]
+        call    StrCatLim
+        mov     eax, [httpStatus]
+        call    AppendNumberLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        ; QUOTA=<rem>\r\n
+        lea     rsi, [szDumpPrefixQ]
+        call    StrCatLim
+        mov     eax, [quotaRemaining]
+        call    AppendNumberLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        ; BACKOFF=<secs>\r\n
+        lea     rsi, [szDumpPrefixB]
+        call    StrCatLim
+        mov     eax, [backoffSecs]
+        call    AppendNumberLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        ; ERROR=<msg>\r\n
+        lea     rsi, [szDumpPrefixE]
+        call    StrCatLim
+        lea     rsi, [errMsgBuf]
+        call    StrCatLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        ; COUNT=<n>\r\n
+        lea     rsi, [szDumpPrefixC]
+        call    StrCatLim
+        mov     eax, [matchCount]
+        call    AppendNumberLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        ; Dump each parsed item summary
+        xor     ebx, ebx
+.d_loop:
+        cmp     ebx, [matchCount]
+        jge     .d_ans
+        cmp     ebx, MAX_LIVE_ITEMS
+        jge     .d_ans
+        mov     eax, ebx
+        imul    rax, sizeof.LIVE_QUESTION
+        lea     r10, [liveDb + rax]
+        push    r10
+
+        lea     rsi, [szDumpPrefixItem]
+        call    StrCatLim
+        pop     r10
+        push    r10
+        mov     eax, [r10 + LIVE_QUESTION.dwId]
+        call    AppendNumberLim
+        lea     rsi, [szDumpSep]
+        call    StrCatLim
+        pop     r10
+        push    r10
+        mov     eax, [r10 + LIVE_QUESTION.dwScore]
+        call    AppendNumberLim
+        lea     rsi, [szDumpSep]
+        call    StrCatLim
+        pop     r10
+        push    r10
+        mov     eax, [r10 + LIVE_QUESTION.bAnswered]
+        call    AppendNumberLim
+        lea     rsi, [szDumpSep]
+        call    StrCatLim
+        pop     r10
+        push    r10
+        lea     rsi, [r10 + LIVE_QUESTION.szAuthor]
+        call    StrCatLim
+        lea     rsi, [szDumpSep]
+        call    StrCatLim
+        pop     r10
+        push    r10
+        lea     rsi, [r10 + LIVE_QUESTION.szTags]
+        call    StrCatLim
+        lea     rsi, [szDumpSep]
+        call    StrCatLim
+        pop     r10
+        push    r10
+        lea     rsi, [r10 + LIVE_QUESTION.szLink]
+        call    StrCatLim
+        lea     rsi, [szDumpSep]
+        call    StrCatLim
+        pop     r10
+        lea     rsi, [r10 + LIVE_QUESTION.szTitle]
+        call    StrCatLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        inc     ebx
+        jmp     .d_loop
+
+.d_ans:
+        ; Check if item 0 details contain fetched answer header "ANSWERS"
+        lea     rsi, [szDumpPrefixAns]
+        call    StrCatLim
+        xor     eax, eax
+        cmp     [matchCount], 0
+        jle     .d_ans_num
+        cmp     dword [liveDb + LIVE_QUESTION.bAnsLoaded], 1
+        jne     .d_ans_num
+        mov     eax, 1
+.d_ans_num:
+        call    AppendNumberLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+
+        ; Write dump file
+        lea     rcx, [dumpPathBuf]
+        invoke  CreateFile, rcx, 40000000h, 0, NULL, 2, 80h, NULL
+        cmp     rax, -1
+        je      .d_exit
+        mov     rbx, rax
+        lea     rax, [dumpBuf]
+        mov     rdx, rdi
+        sub     rdx, rax
+        mov     [dwLength], edx
+        invoke  WriteFile, rbx, dumpBuf, [dwLength], bytesWritten, NULL
+        invoke  CloseHandle, rbx
+.d_exit:
+        ret
+endp
+
+; ------------------------------------------------------------------------------
+; GUI Search Entrypoint: reads search box as UTF-16 -> UTF-8, checks cache & backoff
 ; ------------------------------------------------------------------------------
 proc PerformLiveSearch uses rbx rsi rdi
-        ; 1. Get search query string from edit box
-        lea     rdx, [szSearchBuf]
-        invoke  GetWindowText, [hEditSearch], rdx, 256
+        ; Read query as UTF-16 and convert to UTF-8 (locale-independent!)
+        invoke  GetWindowTextW, [hEditSearch], wideSearchBuf, 250
+        invoke  WideCharToMultiByte, 65001, 0, wideSearchBuf, -1, szSearchBuf, 255, NULL, NULL
 
-        ; If query is empty, do offline search directly without network lag
+        ; If empty/whitespace -> offline curated DB (0 HTTP calls)
         lea     rsi, [szSearchBuf]
 .check_empty_q:
         cmp     byte [rsi], ' '
-        jne     @f
+        je      .skip_sp
+        cmp     byte [rsi], 9
+        je      .skip_sp
+        jmp     .chk_nul
+.skip_sp:
         inc     rsi
         jmp     .check_empty_q
-@@:     cmp     byte [rsi], 0
-        jne     .has_live_q
+.chk_nul:
+        cmp     byte [rsi], 0
+        jne     .check_cache
         call    ExecuteOfflineSearch
         ret
 
-.has_live_q:
-        ; 2. Build Request URL with proper UTF-8 percent-encoding
-        lea     rdi, [apiUrlBuf]
-        lea     rsi, [szApiBaseUrl]
-        call    StrCopy
+.check_cache:
+        ; Avoid redundant live HTTP request if same query & same tab already loaded
+        mov     eax, [currentTab]
+        cmp     eax, [lastTab]
+        jne     .do_live
+        cmp     [isLiveMode], 1
+        jne     .do_live
+        cmp     [matchCount], 0
+        jle     .do_live
+        lea     rsi, [szSearchBuf]
+        lea     rdi, [lastQueryBuf]
+        call    StrEqual
+        test    eax, eax
+        jnz     .done_cached
 
-        ; Check active tab (0 = English, 1 = Russian)
+.do_live:
+        call    ExecuteLiveRequest
+        ret
+
+.done_cached:
+        call    UpdateStatusCount
+        ret
+endp
+
+; ------------------------------------------------------------------------------
+; Core Live API Request (uses fasm-modern-sdk HttpGetEx + HttpMaybeGunzip + json_fast)
+; ------------------------------------------------------------------------------
+proc ExecuteLiveRequest uses rbx rsi rdi r12
+        mov     [httpStatus], 0
+        mov     [backoffSecs], 0
+        mov     byte [errMsgBuf], 0
+
+        ; Respect active API backoff timer (protect daily quota!)
+        invoke  GetTickCount64
+        cmp     rax, [backoffUntil]
+        jae     .build_url
+        cmp     [hStatusBar], 0
+        je      .skip_bo_ui
+        invoke  SetWindowText, [hStatusBar], szStatusBackoff
+.skip_bo_ui:
+        ret
+
+.build_url:
+        lea     rdi, [apiUrlBuf]
+        lea     r12, [apiUrlBuf + 2040]
+        mov     byte [rdi], 0
+
+        lea     rsi, [apiBaseBuf]
+        call    StrCatLim
+        lea     rsi, [szApiSearchPath]
+        call    StrCatLim
+
         cmp     [currentTab], 1
         jne     .url_english
-
-        ; Russian site
         lea     rsi, [szSiteRuParam]
-        call    StrCat
+        call    StrCatLim
         jmp     .url_query
-
 .url_english:
         lea     rsi, [szSiteEnParam]
-        call    StrCat
+        call    StrCatLim
 
 .url_query:
         lea     rsi, [szQueryPrefix]
-        call    StrCat
+        call    StrCatLim
 
-        ; Convert szSearchBuf from ANSI to UTF-8
-        invoke  MultiByteToWideChar, 0, 0, szSearchBuf, -1, wideTmp, 512
-        invoke  WideCharToMultiByte, 65001, 0, wideTmp, -1, utf8Tmp, 1024, NULL, NULL
-
-        ; Scan utf8Tmp and URL-encode into [rdi]
-        lea     rsi, [utf8Tmp]
+        ; Percent-encode UTF-8 query directly from szSearchBuf
+        lea     rsi, [szSearchBuf]
 .url_enc_loop:
+        cmp     rdi, r12
+        jae     .url_enc_done
         lodsb
         test    al, al
         jz      .url_enc_done
@@ -64,7 +323,13 @@ proc PerformLiveSearch uses rbx rsi rdi
         mov     al, '+'
         stosb
         jmp     .url_enc_loop
-@@:     cmp     al, '0'
+@@:     cmp     al, '-'
+        je      .url_pass
+        cmp     al, '_'
+        je      .url_pass
+        cmp     al, '.'
+        je      .url_pass
+        cmp     al, '0'
         jb      .url_percent
         cmp     al, '9'
         jbe     .url_pass
@@ -76,14 +341,11 @@ proc PerformLiveSearch uses rbx rsi rdi
         jb      .url_percent
         cmp     al, 'z'
         jbe     .url_pass
-        cmp     al, '-'
-        je      .url_pass
-        cmp     al, '_'
-        je      .url_pass
-        cmp     al, '.'
-        je      .url_pass
 .url_percent:
         mov     dl, al
+        lea     rax, [rdi + 3]
+        cmp     rax, r12
+        ja      .url_enc_done
         mov     al, '%'
         stosb
         mov     al, dl
@@ -101,67 +363,79 @@ proc PerformLiveSearch uses rbx rsi rdi
 .url_enc_done:
         mov     byte [rdi], 0
 
-        ; Append filter & pagesize (&pagesize=20&filter=withbody)
         lea     rsi, [szApiSuffix]
-        call    StrCat
+        call    StrCatLim
 
-        ; 3. Update status to "Connecting..."
+        ; Update status bar if GUI active
+        cmp     [hStatusBar], 0
+        je      @f
         invoke  SetWindowText, [hStatusBar], szStatusConnecting
+@@:
+        ; HttpGetEx(url, headers, netRawBuf, 524288, 12000, &httpStatus)
+        lea     rcx, [apiUrlBuf]
+        lea     rdx, [szReqHeaders]
+        lea     r8, [netRawBuf]
+        mov     r9, 524288
+        sub     rsp, 48
+        mov     qword [rsp + 32], 12000
+        lea     rax, [httpStatus]
+        mov     [rsp + 40], rax
+        call    HttpGetEx
+        add     rsp, 48
+        mov     [rawRespLen], rax
 
-        ; 4. WinINet HTTP GET Request
-        invoke  InternetOpen, szUserAgent, 1, NULL, NULL, 0
-        test    rax, rax
-        jz      .fallback_offline
-        mov     [hInternet], rax
-
-        invoke  InternetOpenUrl, [hInternet], apiUrlBuf, NULL, 0, 84800000h, 0
-        test    rax, rax
-        jz      .net_error
-        mov     [hUrl], rax
-
-        ; Read response loop
-        xor     ebx, ebx        ; totalBytes = 0
-
-.read_chunk:
-        lea     rax, [netBuffer + rbx]
-        invoke  InternetReadFile, [hUrl], rax, 4096, addr bytesRead
-        test    eax, eax
-        jz      .read_done
-
-        mov     eax, [bytesRead]
-        test    eax, eax
-        jz      .read_done
-
-        add     ebx, eax
-        cmp     ebx, 125000
-        jge     .read_done
-        jmp     .read_chunk
-
-.read_done:
-        mov     byte [netBuffer + rbx], 0
-
-        ; Close WinINet handles
-        invoke  InternetCloseHandle, [hUrl]
-        invoke  InternetCloseHandle, [hInternet]
-
-        cmp     ebx, 50
+        cmp     rax, 0
         jl      .fallback_offline
 
-        ; 5. Parse Live Questions from JSON response
+        ; Decompress gzip transparently via fasm-modern-sdk zlib_fast if 1F 8B
+        mov     [decompRespLen], 0
+        lea     rcx, [netRawBuf]
+        mov     rdx, [rawRespLen]
+        lea     r8, [netBuffer]
+        mov     r9, 1048575
+        sub     rsp, 48
+        lea     rax, [decompRespLen]
+        mov     [rsp + 32], rax
+        call    HttpMaybeGunzip
+        add     rsp, 48
+        test    eax, eax
+        jnz     .gz_error
+        mov     rax, [decompRespLen]
+        mov     byte [netBuffer + rax], 0
+
+        ; Update last query cache metadata
+        lea     rdi, [lastQueryBuf]
+        lea     rsi, [szSearchBuf]
+        mov     edx, 255
+        call    StrCopyBound
+        mov     eax, [currentTab]
+        mov     [lastTab], eax
+
+        ; Parse JSON response (including quota, backoff, error_message, items)
         call    ParseLiveJsonResponse
         ret
 
-.net_error:
-        invoke  InternetCloseHandle, [hInternet]
+.gz_error:
+        mov     [matchCount], 0
+        cmp     [hStatusBar], 0
+        je      @f
+        invoke  SetWindowText, [hStatusBar], szStatusGzErr
+@@:
+        ret
 
 .fallback_offline:
-        ; Fallback to Curated Offline Questions
+        cmp     [hMainWnd], 0
+        je      .fb_done
         call    ExecuteOfflineSearch
+        cmp     [hStatusBar], 0
+        je      .fb_done
+        invoke  SetWindowText, [hStatusBar], szStatusOfflineFb
+.fb_done:
         ret
 endp
 
 ; ------------------------------------------------------------------------------
-; Helper: Convert 4-bit nibble in AL to Hex ASCII Character ('0'-'9', 'A'-'F')
+; Helper: Convert 4-bit nibble in AL to uppercase Hex ASCII
 ; ------------------------------------------------------------------------------
 HexDigit:
         cmp     al, 10
@@ -172,922 +446,946 @@ HexDigit:
         ret
 
 ; ------------------------------------------------------------------------------
-; Fast JSON Parser for Stack Overflow API responses
+; Depth-Aware JSON Parser for StackExchange API v2.3 (uses json_fast.inc)
 ; ------------------------------------------------------------------------------
-proc ParseLiveJsonResponse uses rbx rsi rdi
+proc ParseLiveJsonResponse uses rbx rsi rdi r12 r13 r14
+        cmp     [hListQuestions], 0
+        je      @f
         invoke  SendMessage, [hListQuestions], LB_RESETCONTENT, 0, 0
+@@:
         mov     [matchCount], 0
         mov     [isLiveMode], 1
 
-        ; Find "quota_remaining":
-        lea     rsi, [netBuffer]
-        lea     rdi, [szKeyQuota]
-        call    FindSubStr
-        test    rax, rax
-        jz      @f
-        add     rax, 18
-        mov     rsi, rax
-        call    ParseIntNumber
+        ; Root: quota_remaining, quota_max, backoff, error_message
+        lea     rcx, [netBuffer]
+        lea     rdx, [szKeyQuotaName]
+        movsxd  r8, dword [quotaRemaining]
+        call    JsonGetInt
         mov     [quotaRemaining], eax
 
-@@:     ; Locate start of items: "items":[
-        lea     rsi, [netBuffer]
-        lea     rdi, [szKeyItems]
-        call    FindSubStr
+        lea     rcx, [netBuffer]
+        lea     rdx, [szKeyQuotaMax]
+        movsxd  r8, dword [quotaMax]
+        call    JsonGetInt
+        mov     [quotaMax], eax
+
+        lea     rcx, [netBuffer]
+        lea     rdx, [szKeyBackoff]
+        xor     r8d, r8d
+        call    JsonGetInt
+        mov     [backoffSecs], eax
+        test    eax, eax
+        jle     @f
+        mov     r12d, eax
+        invoke  GetTickCount64
+        movsxd  rcx, r12d
+        imul    rcx, 1000
+        add     rax, rcx
+        mov     [backoffUntil], rax
+@@:
+        lea     rcx, [netBuffer]
+        lea     rdx, [szKeyErrorMsg]
+        lea     r8, [errMsgBuf]
+        mov     r9, 512
+        call    JsonGetStr
+
+        ; Check HTTP status != 200 or non-empty error_message
+        cmp     [httpStatus], 0
+        je      .check_items
+        cmp     [httpStatus], 200
+        je      .check_items
+        cmp     [hStatusBar], 0
+        je      .err_done
+        lea     rdi, [statusBuf]
+        lea     r12, [statusBuf + 1000]
+        mov     byte [rdi], 0
+        lea     rsi, [szStatusHttpErr]
+        call    StrCatLim
+        mov     eax, [httpStatus]
+        call    AppendNumberLim
+        cmp     byte [errMsgBuf], 0
+        je      .show_http_err
+        lea     rsi, [szAnsMidPrefix]
+        call    StrCatLim
+        lea     rsi, [errMsgBuf]
+        call    StrCatLim
+.show_http_err:
+        invoke  SetWindowText, [hStatusBar], statusBuf
+        cmp     [hEditDetails], 0
+        je      .err_done
+        lea     rcx, [statusBuf]
+        call    RenderDetailsRich
+.err_done:
+        ret
+
+.check_items:
+        lea     rcx, [netBuffer]
+        lea     rdx, [szKeyItemsName]
+        call    JsonFindKey
         test    rax, rax
         jz      .no_results
-        add     rax, 8
-        mov     rsi, rax
-
+        mov     rcx, rax
+        call    JsonArrayFirst
+        test    rax, rax
+        jz      .no_results
+        mov     r13, rax                ; r13 = current item JSON pointer
         mov     [itemIdx], 0
 
 .loop_items:
         cmp     [itemIdx], MAX_LIVE_ITEMS
         jge     .parse_done
-
-        ; Skip whitespace, newlines, commas until '{' or ']'
-.skip_ws_loop:
-        lodsb
-        test    al, al
+        test    r13, r13
         jz      .parse_done
-        cmp     al, ']'
-        je      .parse_done
-        cmp     al, '{'
-        je      .found_item_start
-        jmp     .skip_ws_loop
+        cmp     byte [r13], '{'
+        jne     .advance_item
 
-.found_item_start:
-        dec     rsi                     ; rsi points at '{'
-        mov     [pItemStart], rsi
-        inc     rsi                     ; past '{'
-
-        ; Scan forward with depth counter to find matching closing '}'
-        mov     ebx, 1                  ; depth = 1
-        xor     edx, edx                ; in_str flag (0 = false, 1 = true)
-
-.scan_depth_loop:
-        lodsb
-        test    al, al
-        jz      .found_item_end
-        test    edx, edx
-        jnz     .in_str_mode
-
-        ; Not in string
-        cmp     al, '"'
-        jne     @f
-        mov     edx, 1                  ; enter string mode
-        jmp     .scan_depth_loop
-@@:     cmp     al, '{'
-        jne     @f
-        inc     ebx                     ; depth++
-        jmp     .scan_depth_loop
-@@:     cmp     al, '}'
-        jne     .scan_depth_loop
-        dec     ebx                     ; depth--
-        jz      .found_item_end         ; depth == 0 -> matching end of item!
-        jmp     .scan_depth_loop
-
-.in_str_mode:
-        cmp     al, '\'
-        jne     @f
-        lodsb                           ; skip escaped char after backslash
-        jmp     .scan_depth_loop
-@@:     cmp     al, '"'
-        jne     .scan_depth_loop
-        xor     edx, edx                ; exit string mode
-        jmp     .scan_depth_loop
-
-.found_item_end:
-        ; Null-terminate this individual item object temporarily
-        mov     [pItemEnd], rsi
-        mov     al, [rsi]
-        mov     [savedChar], al
-        mov     byte [rsi], 0
-
-        ; Calculate pointer to current liveQuestion struct
         mov     eax, [itemIdx]
         imul    rax, sizeof.LIVE_QUESTION
         lea     rbx, [liveDb + rax]
         mov     [pItem], rbx
         mov     dword [rbx + LIVE_QUESTION.bAnsLoaded], 0
+        mov     byte [rbx + LIVE_QUESTION.szTags], 0
+        mov     byte [rbx + LIVE_QUESTION.szAuthor], 0
+        mov     byte [rbx + LIVE_QUESTION.szLink], 0
+        mov     byte [rbx + LIVE_QUESTION.szTitle], 0
+        mov     byte [rbx + LIVE_QUESTION.szDetails], 0
 
-        ; 1. Question ID
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyQId]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_qid
-        add     rax, 14
-        mov     rsi, rax
-        call    ParseIntNumber
-        mov     rbx, [pItem]
+        ; 1. question_id
+        mov     rcx, r13
+        lea     rdx, [szKeyQIdName]
+        xor     r8d, r8d
+        call    JsonGetInt
         mov     [rbx + LIVE_QUESTION.dwId], eax
-        jmp     .chk_score
-.no_qid:
-        mov     rbx, [pItem]
-        mov     dword [rbx + LIVE_QUESTION.dwId], 0
 
-.chk_score:
-        ; 2. Score
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyScore]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_score
-        add     rax, 8
-        mov     rsi, rax
-        call    ParseIntNumber
-        mov     rbx, [pItem]
+        ; 2. score (top-level only — immune to "score": inside body!)
+        mov     rcx, r13
+        lea     rdx, [szKeyScoreName]
+        xor     r8d, r8d
+        call    JsonGetInt
         mov     [rbx + LIVE_QUESTION.dwScore], eax
-        jmp     .chk_ans
-.no_score:
-        mov     rbx, [pItem]
-        mov     dword [rbx + LIVE_QUESTION.dwScore], 0
 
-.chk_ans:
-        ; 3. Answers
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyAnswers]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_ans
-        add     rax, 15
-        mov     rsi, rax
-        call    ParseIntNumber
-        mov     rbx, [pItem]
+        ; 3. answer_count
+        mov     rcx, r13
+        lea     rdx, [szKeyAnsCntName]
+        xor     r8d, r8d
+        call    JsonGetInt
         mov     [rbx + LIVE_QUESTION.dwAnswers], eax
-        jmp     .chk_views
-.no_ans:
-        mov     rbx, [pItem]
-        mov     dword [rbx + LIVE_QUESTION.dwAnswers], 0
 
-.chk_views:
-        ; 4. Views
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyViews]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_views
-        add     rax, 13
-        mov     rsi, rax
-        call    ParseIntNumber
-        mov     rbx, [pItem]
+        ; 4. view_count
+        mov     rcx, r13
+        lea     rdx, [szKeyViewsName]
+        xor     r8d, r8d
+        call    JsonGetInt
         mov     [rbx + LIVE_QUESTION.dwViews], eax
-        jmp     .chk_answered
-.no_views:
-        mov     rbx, [pItem]
-        mov     dword [rbx + LIVE_QUESTION.dwViews], 0
 
-.chk_answered:
         ; 5. is_answered
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyAnswered]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_answered
-        add     rax, 14
-        cmp     byte [rax], 't'
-        sete    al
-        movzx   eax, al
-        mov     rbx, [pItem]
+        mov     rcx, r13
+        lea     rdx, [szKeyAnsweredName]
+        xor     r8d, r8d
+        call    JsonGetBool
         mov     [rbx + LIVE_QUESTION.bAnswered], eax
-        jmp     .chk_author
-.no_answered:
-        mov     rbx, [pItem]
-        mov     dword [rbx + LIVE_QUESTION.bAnswered], 0
 
-.chk_author:
-        ; 6. Author
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyAuthor]
-        call    FindSubStr
+        ; 6. owner.display_name (nested object lookup!)
+        mov     rcx, r13
+        lea     rdx, [szKeyOwner]
+        call    JsonFindKey
         test    rax, rax
-        jz      .no_author
-        add     rax, 16
-        mov     rsi, rax
-        lea     rdi, [utf8Tmp]
-        xor     ecx, ecx
-.a_loop:
-        lodsb
-        cmp     al, '"'
-        je      .a_end
-        test    al, al
-        jz      .a_end
-        cmp     ecx, 100
-        jge     .a_loop
-        stosb
-        inc     ecx
-        jmp     .a_loop
-.a_end:
-        mov     byte [rdi], 0
-        invoke  MultiByteToWideChar, 65001, 0, utf8Tmp, -1, wideTmp, 512
-        mov     rbx, [pItem]
-        lea     rax, [rbx + LIVE_QUESTION.szAuthor]
-        invoke  WideCharToMultiByte, 0, 0, wideTmp, -1, rax, 120, NULL, NULL
-        mov     rbx, [pItem]
-        cmp     byte [rbx + LIVE_QUESTION.szAuthor], 0
-        jne     .chk_link
-.no_author:
-        mov     rbx, [pItem]
+        jz      .default_author
+        mov     rcx, rax
+        lea     rdx, [szKeyDisplayName]
+        lea     r8, [rbx + LIVE_QUESTION.szAuthor]
+        mov     r9, 120
+        call    JsonGetStr
+        test    rax, rax
+        jz      .default_author
+        lea     rsi, [rbx + LIVE_QUESTION.szAuthor]
+        call    DecodeHtmlEntities
+        jmp     .parse_tags
+.default_author:
         lea     rdi, [rbx + LIVE_QUESTION.szAuthor]
         lea     rsi, [szAuthorCommunity]
-        call    StrCopy
+        mov     edx, 120
+        call    StrCopyBound
 
-.chk_link:
-        ; 7. Link
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyLink]
-        call    FindSubStr
+.parse_tags:
+        ; 7. tags array -> comma-separated UTF-8 string
+        mov     rcx, r13
+        lea     rdx, [szKeyTags]
+        call    JsonFindKey
         test    rax, rax
-        jz      .no_link
-        add     rax, 8
-        mov     rsi, rax
-        mov     rbx, [pItem]
-        lea     rdi, [rbx + LIVE_QUESTION.szLink]
-        xor     ecx, ecx
-.l_loop:
-        lodsb
-        cmp     al, '"'
-        je      .l_end
-        test    al, al
-        jz      .l_end
-        cmp     ecx, 800
-        jge     .l_loop
-        stosb
-        inc     ecx
-        jmp     .l_loop
-.l_end:
+        jz      .parse_link
+        mov     rcx, rax
+        call    JsonArrayFirst
+        mov     r14, rax
+        lea     rdi, [rbx + LIVE_QUESTION.szTags]
+        lea     r12, [rbx + LIVE_QUESTION.szTags + 250]
         mov     byte [rdi], 0
-        jmp     .chk_title
-.no_link:
-        mov     rbx, [pItem]
-        mov     byte [rbx + LIVE_QUESTION.szLink], 0
+.tag_loop:
+        test    r14, r14
+        jz      .parse_link
+        cmp     byte [r14], '"'
+        jne     .next_tag
+        lea     rcx, [rbx + LIVE_QUESTION.szTags]
+        cmp     rdi, rcx
+        je      .tag_copy
+        cmp     rdi, r12
+        jae     .parse_link
+        mov     byte [rdi], ','
+        inc     rdi
+        mov     byte [rdi], ' '
+        inc     rdi
+        mov     byte [rdi], 0
+.tag_copy:
+        mov     rcx, r14
+        lea     rdx, [errMsgBuf]
+        mov     r8, 64
+        call    JsonCopyStrVal
+        lea     rsi, [errMsgBuf]
+        call    StrCatLim
+.next_tag:
+        mov     rcx, r14
+        call    JsonArrayNext
+        mov     r14, rax
+        jmp     .tag_loop
 
-.chk_title:
-        ; 8. Title
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyTitle]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_title
-        add     rax, 9
-        mov     rsi, rax
-        lea     rdi, [utf8Tmp]
-        xor     ecx, ecx
-.t_loop:
-        lodsb
-        cmp     al, '"'
-        je      .t_end
-        test    al, al
-        jz      .t_end
-        cmp     ecx, 500
-        jge     .t_loop
-        stosb
-        inc     ecx
-        jmp     .t_loop
-.t_end:
-        mov     byte [rdi], 0
-        lea     rsi, [utf8Tmp]
+.parse_link:
+        ; 8. top-level question link (NEVER owner.link!)
+        mov     rcx, r13
+        lea     rdx, [szKeyLinkName]
+        lea     r8, [rbx + LIVE_QUESTION.szLink]
+        mov     r9, 1020
+        call    JsonGetStr
+
+        ; 9. title (UTF-8 + HTML entities decoded via xml_fast.inc)
+        mov     rcx, r13
+        lea     rdx, [szKeyTitle]
+        lea     r8, [rbx + LIVE_QUESTION.szTitle]
+        mov     r9, 500
+        call    JsonGetStr
+        lea     rsi, [rbx + LIVE_QUESTION.szTitle]
         call    DecodeHtmlEntities
-        invoke  MultiByteToWideChar, 65001, 0, utf8Tmp, -1, wideTmp, 512
-        mov     rbx, [pItem]
-        lea     rax, [rbx + LIVE_QUESTION.szTitle]
-        invoke  WideCharToMultiByte, 0, 0, wideTmp, -1, rax, 500, NULL, NULL
-        jmp     .chk_body
-.no_title:
-        mov     rbx, [pItem]
-        mov     byte [rbx + LIVE_QUESTION.szTitle], 0
 
-.chk_body:
-        ; 9. Body HTML
-        mov     rsi, [pItemStart]
-        lea     rdi, [szKeyBody]
-        call    FindSubStr
+        ; 10. body HTML -> formatted UTF-8 text (bounds-checked)
+        mov     rcx, r13
+        lea     rdx, [szKeyBodyName]
+        lea     r8, [bodyTmp]
+        mov     r9, 65000
+        call    JsonGetStr
         test    rax, rax
         jz      .no_body
-        add     rax, 8
-        mov     rsi, rax
-        lea     rdi, [utf8Tmp]
-        xor     ecx, ecx
-.b_loop:
-        lodsb
-        cmp     al, '"'
-        jne     @f
-        cmp     byte [rsi - 2], '\'
-        je      @f
-        jmp     .b_end
-@@:     test    al, al
-        jz      .b_end
-        cmp     ecx, 28000
-        jge     .b_loop
-        stosb
-        inc     ecx
-        jmp     .b_loop
-.b_end:
-        mov     byte [rdi], 0
-        invoke  MultiByteToWideChar, 65001, 0, utf8Tmp, -1, wideTmp, 16384
-        invoke  WideCharToMultiByte, 0, 0, wideTmp, -1, bodyTmp, 32000, NULL, NULL
-
-        ; Convert HTML to styled terminal containers in ansTmp
         lea     rsi, [bodyTmp]
         lea     rdi, [ansTmp]
+        mov     edx, 65000
         call    FormatHtmlToDetails
         jmp     .build_item
-
 .no_body:
         lea     rdi, [ansTmp]
         lea     rsi, [szLiveDetailBody]
-        call    StrCopy
+        mov     edx, 65000
+        call    StrCopyBound
 
 .build_item:
         mov     rbx, [pItem]
-
-        ; Format listbox display entry:
-        ; "▲ {score} | {answers} ans | {title}"
-        lea     rdi, [itemDisplayBuf]
-        lea     rsi, [szScorePrefix]
-        call    StrCopy
-
-        mov     eax, [rbx + LIVE_QUESTION.dwScore]
-        call    AppendNumber
-
-        lea     rsi, [szAnsMidPrefix]
-        call    StrCat
-
-        cmp     [rbx + LIVE_QUESTION.bAnswered], 1
-        jne     @f
-        lea     rsi, [szSolvedBadge]
-        call    StrCat
-
-@@:     mov     eax, [rbx + LIVE_QUESTION.dwAnswers]
-        call    AppendNumber
-
-        lea     rsi, [szAnsSuffix]
-        call    StrCat
-
-        lea     rsi, [rbx + LIVE_QUESTION.szTitle]
-        call    StrCat
-
-        ; Add to listbox
-        lea     rax, [itemDisplayBuf]
+        cmp     [hListQuestions], 0
+        je      .skip_lb_add
+        lea     rax, [rbx + LIVE_QUESTION.szTitle]
         invoke  SendMessage, [hListQuestions], LB_ADDSTRING, 0, rax
         mov     rdi, rax
-
         mov     eax, [itemIdx]
         invoke  SendMessage, [hListQuestions], LB_SETITEMDATA, rdi, rax
+.skip_lb_add:
 
-        ; Format full details text
-        mov     rbx, [pItem]
+        ; Format full details text into LIVE_QUESTION.szDetails (32 KB, bounds-checked)
         lea     rdi, [rbx + LIVE_QUESTION.szDetails]
-        lea     rsi, [szDividerLine]
-        call    StrCopy
+        lea     r12, [rbx + LIVE_QUESTION.szDetails + LIVE_DETAILS_CAP - 16]
+        mov     byte [rdi], 0
 
+        lea     rsi, [szDividerLine]
+        call    StrCatLim
         lea     rsi, [rbx + LIVE_QUESTION.szTitle]
-        call    StrCat
-
+        call    StrCatLim
         lea     rsi, [szCRLF]
-        call    StrCat
-
+        call    StrCatLim
         lea     rsi, [szDividerLine]
-        call    StrCat
+        call    StrCatLim
 
         lea     rsi, [szScorePrefix]
-        call    StrCat
+        call    StrCatLim
         mov     eax, [rbx + LIVE_QUESTION.dwScore]
-        call    AppendNumber
-
+        call    AppendNumberLim
         lea     rsi, [szMetaAnswers]
-        call    StrCat
+        call    StrCatLim
         mov     eax, [rbx + LIVE_QUESTION.dwAnswers]
-        call    AppendNumber
-
+        call    AppendNumberLim
         lea     rsi, [szMetaViews]
-        call    StrCat
+        call    StrCatLim
         mov     eax, [rbx + LIVE_QUESTION.dwViews]
-        call    AppendNumber
-
+        call    AppendNumberLim
         lea     rsi, [szMetaAuthor]
-        call    StrCat
+        call    StrCatLim
         lea     rsi, [rbx + LIVE_QUESTION.szAuthor]
-        call    StrCat
-
+        call    StrCatLim
         lea     rsi, [szCRLF]
-        call    StrCat
+        call    StrCatLim
 
+        cmp     byte [rbx + LIVE_QUESTION.szTags], 0
+        je      @f
+        lea     rsi, [szMetaTags]
+        call    StrCatLim
+        lea     rsi, [rbx + LIVE_QUESTION.szTags]
+        call    StrCatLim
+        lea     rsi, [szCRLF]
+        call    StrCatLim
+@@:
         lea     rsi, [szMetaUrl]
-        call    StrCat
+        call    StrCatLim
         lea     rsi, [rbx + LIVE_QUESTION.szLink]
-        call    StrCat
-
+        call    StrCatLim
         lea     rsi, [szCRLF]
-        call    StrCat
+        call    StrCatLim
         lea     rsi, [szThinDivider]
-        call    StrCat
-
+        call    StrCatLim
         lea     rsi, [szSectionQuestion]
-        call    StrCat
-
+        call    StrCatLim
         lea     rsi, [ansTmp]
-        call    StrCat
+        call    StrCatLim
 
         inc     [matchCount]
         inc     [itemIdx]
 
-        ; Restore temporarily nulled character at pItemEnd and advance
-        mov     rsi, [pItemEnd]
-        mov     al, [savedChar]
-        mov     [rsi], al
+.advance_item:
+        mov     rcx, r13
+        call    JsonArrayNext
+        mov     r13, rax
         jmp     .loop_items
 
 .parse_done:
+        mov     byte [errMsgBuf], 0
         cmp     [matchCount], 0
         jle     .no_results
-
-        ; Select first item
+        cmp     [hListQuestions], 0
+        je      @f
         invoke  SendMessage, [hListQuestions], LB_SETCURSEL, 0, 0
         call    OnQuestionSelected
-
-        ; Update Status Bar with count and quota
         call    UpdateStatusCount
+@@:
         ret
 
 .no_results:
-        invoke  SetWindowText, [hEditDetails], szNoMatchesDetails
+        cmp     [hEditDetails], 0
+        je      @f
+        lea     rcx, [szNoMatchesDetails]
+        call    RenderDetailsRich
         invoke  SetWindowText, [hStatusBar], szStatusNoMatches
+@@:
         ret
 endp
 
 ; ------------------------------------------------------------------------------
-; Live Answer Fetcher & Appender for Selected Question
+; Live Answer Fetcher & Bounds-Checked Appender for Selected Question
+; RCX = question_id, RDX = ptr to LIVE_QUESTION.szDetails (capacity LIVE_DETAILS_CAP)
 ; ------------------------------------------------------------------------------
-proc FetchLiveAnswer uses rbx rsi rdi r12
+proc FetchLiveAnswer uses rbx rsi rdi r12 r13
         local   qid:QWORD
         local   pDest:QWORD
+        local   pEnd:QWORD
+        local   aStatus:DWORD
+        local   aRawLen:QWORD
+        local   aOutLen:QWORD
 
         mov     [qid], rcx
         mov     [pDest], rdx
+        lea     rax, [rdx + LIVE_DETAILS_CAP - 16]
+        mov     [pEnd], rax
 
-        ; Build Answer URL:
-        ; https://api.stackexchange.com/2.3/questions/{qid}/answers?site=...&filter=withbody&order=desc&sort=votes&pagesize=1
+        ; Respect backoff timer
+        invoke  GetTickCount64
+        cmp     rax, [backoffUntil]
+        jb      .exit_err
+
+        ; Build Answer URL: <apiBase>/questions/<qid>/answers?site=...&filter=withbody&order=desc&sort=votes&pagesize=1
         lea     rdi, [apiUrlBuf]
-        lea     rsi, [szApiAnsBase]
-        call    StrCopy
-
+        lea     r12, [apiUrlBuf + 2040]
+        mov     byte [rdi], 0
+        lea     rsi, [apiBaseBuf]
+        call    StrCatLim
+        lea     rsi, [szApiAnsPathPrefix]
+        call    StrCatLim
         mov     rax, [qid]
-        call    AppendNumber
-
+        call    AppendNumberLim
         lea     rsi, [szApiAnsPath]
-        call    StrCat
-
+        call    StrCatLim
         cmp     [currentTab], 1
         jne     .ans_en
         lea     rsi, [szSiteRuOnly]
-        call    StrCat
+        call    StrCatLim
         jmp     .ans_filter
 .ans_en:
         lea     rsi, [szSiteEnOnly]
-        call    StrCat
+        call    StrCatLim
 .ans_filter:
         lea     rsi, [szApiAnsFilter]
-        call    StrCat
+        call    StrCatLim
 
-        ; WinINet Request
-        invoke  InternetOpen, szUserAgent, 1, NULL, NULL, 0
-        test    rax, rax
-        jz      .exit_err
-        mov     [hInternet], rax
-
-        invoke  InternetOpenUrl, [hInternet], apiUrlBuf, NULL, 0, 84800000h, 0
-        test    rax, rax
-        jz      .net_err
-        mov     [hUrl], rax
-
-        xor     ebx, ebx
-.read_ans:
-        lea     rax, [ansNetBuf + rbx]
-        invoke  InternetReadFile, [hUrl], rax, 4096, addr bytesRead
-        test    eax, eax
-        jz      .read_done
-        mov     eax, [bytesRead]
-        test    eax, eax
-        jz      .read_done
-        add     ebx, eax
-        cmp     ebx, 60000
-        jge     .read_done
-        jmp     .read_ans
-
-.read_done:
-        mov     byte [ansNetBuf + rbx], 0
-        invoke  InternetCloseHandle, [hUrl]
-        invoke  InternetCloseHandle, [hInternet]
-
-        cmp     ebx, 30
+        mov     [aStatus], 0
+        lea     rcx, [apiUrlBuf]
+        lea     rdx, [szReqHeaders]
+        lea     r8, [ansRawBuf]
+        mov     r9, 262144
+        sub     rsp, 48
+        mov     qword [rsp + 32], 12000
+        lea     rax, [aStatus]
+        mov     [rsp + 40], rax
+        call    HttpGetEx
+        add     rsp, 48
+        mov     [aRawLen], rax
+        cmp     rax, 0
         jl      .exit_err
 
-        ; Locate "items":[
-        lea     rsi, [ansNetBuf]
-        lea     rdi, [szKeyItems]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_ans_items
-        add     rax, 8
-        mov     rsi, rax
+        mov     [aOutLen], 0
+        lea     rcx, [ansRawBuf]
+        mov     rdx, [aRawLen]
+        lea     r8, [ansNetBuf]
+        mov     r9, 524287
+        sub     rsp, 48
+        lea     rax, [aOutLen]
+        mov     [rsp + 32], rax
+        call    HttpMaybeGunzip
+        add     rsp, 48
+        test    eax, eax
+        jnz     .exit_err
+        mov     rax, [aOutLen]
+        mov     byte [ansNetBuf + rax], 0
 
-        ; Check if items array is empty "[]"
-        cmp     byte [rsi], ']'
-        je      .no_ans_items
+        ; Update quota & backoff from answer response
+        lea     rcx, [ansNetBuf]
+        lea     rdx, [szKeyQuotaName]
+        movsxd  r8, dword [quotaRemaining]
+        call    JsonGetInt
+        mov     [quotaRemaining], eax
 
-        ; Extract answer author
-        lea     rdi, [szKeyAuthor]
-        call    FindSubStr
+        lea     rcx, [ansNetBuf]
+        lea     rdx, [szKeyBackoff]
+        xor     r8d, r8d
+        call    JsonGetInt
+        test    eax, eax
+        jle     @f
+        mov     r12d, eax
+        invoke  GetTickCount64
+        movsxd  rcx, r12d
+        imul    rcx, 1000
+        add     rax, rcx
+        mov     [backoffUntil], rax
+@@:
+        cmp     [aStatus], 200
+        jne     .exit_err
+
+        ; First answer object in "items"
+        lea     rcx, [ansNetBuf]
+        lea     rdx, [szKeyItemsName]
+        call    JsonFindKey
         test    rax, rax
-        jz      .default_ans_author
-        add     rax, 16
-        mov     rsi, rax
-        lea     rdi, [utf8Tmp]
-        xor     ecx, ecx
-.ans_a_loop:
-        lodsb
-        cmp     al, '"'
-        je      .ans_a_end
-        test    al, al
-        jz      .ans_a_end
-        cmp     ecx, 100
-        jge     .ans_a_loop
-        stosb
-        inc     ecx
-        jmp     .ans_a_loop
-.ans_a_end:
-        mov     byte [rdi], 0
-        invoke  MultiByteToWideChar, 65001, 0, utf8Tmp, -1, wideTmp, 512
-        lea     rax, [ansAuthorBuf]
-        invoke  WideCharToMultiByte, 0, 0, wideTmp, -1, rax, 120, NULL, NULL
-        jmp     .have_ans_author
-.default_ans_author:
+        jz      .exit_err
+        mov     rcx, rax
+        call    JsonArrayFirst
+        test    rax, rax
+        jz      .exit_err
+        mov     r13, rax
+
+        ; Author (nested owner.display_name)
+        mov     byte [ansAuthorBuf], 0
+        mov     rcx, r13
+        lea     rdx, [szKeyOwner]
+        call    JsonFindKey
+        test    rax, rax
+        jz      .def_ans_author
+        mov     rcx, rax
+        lea     rdx, [szKeyDisplayName]
+        lea     r8, [ansAuthorBuf]
+        mov     r9, 120
+        call    JsonGetStr
+        test    rax, rax
+        jz      .def_ans_author
+        lea     rsi, [ansAuthorBuf]
+        call    DecodeHtmlEntities
+        jmp     .ans_score
+.def_ans_author:
         lea     rdi, [ansAuthorBuf]
         lea     rsi, [szAuthorCommunity]
-        call    StrCopy
+        mov     edx, 120
+        call    StrCopyBound
 
-.have_ans_author:
-        ; Extract answer score
-        lea     rsi, [ansNetBuf]
-        lea     rdi, [szKeyScore]
-        call    FindSubStr
-        test    rax, rax
-        jz      .zero_ans_score
-        add     rax, 8
-        mov     rsi, rax
-        call    ParseIntNumber
+.ans_score:
+        mov     rcx, r13
+        lea     rdx, [szKeyScoreName]
+        xor     r8d, r8d
+        call    JsonGetInt
         mov     [currScore], eax
-        jmp     .check_accepted
-.zero_ans_score:
-        mov     [currScore], 0
 
-.check_accepted:
-        ; Extract is_accepted
-        lea     rsi, [ansNetBuf]
-        lea     rdi, [szKeyIsAccepted]
-        call    FindSubStr
-        xor     ebx, ebx
+        mov     rcx, r13
+        lea     rdx, [szKeyIsAcceptedName]
+        xor     r8d, r8d
+        call    JsonGetBool
+        mov     ebx, eax
+
+        mov     rcx, r13
+        lea     rdx, [szKeyBodyName]
+        lea     r8, [bodyTmp]
+        mov     r9, 65000
+        call    JsonGetStr
         test    rax, rax
-        jz      .not_acc
-        add     rax, 14
-        cmp     byte [rax], 't'
-        jne     .not_acc
-        mov     ebx, 1
-.not_acc:
+        jz      .exit_err
 
-        ; Extract answer body: "body":"
-        lea     rsi, [ansNetBuf]
-        lea     rdi, [szKeyBody]
-        call    FindSubStr
-        test    rax, rax
-        jz      .no_ans_body
-        add     rax, 8
-        mov     rsi, rax
-
-        ; Convert UTF-8 answer HTML into ANSI in bodyTmp
-        lea     rdi, [utf8Tmp]
-        xor     ecx, ecx
-.ans_b_loop:
-        lodsb
-        cmp     al, '"'
-        jne     @f
-        cmp     byte [rsi - 2], '\'
-        je      @f
-        jmp     .ans_b_end
-@@:     test    al, al
-        jz      .ans_b_end
-        cmp     ecx, 15000
-        jge     .ans_b_loop
-        stosb
-        inc     ecx
-        jmp     .ans_b_loop
-.ans_b_end:
-        mov     byte [rdi], 0
-
-        invoke  MultiByteToWideChar, 65001, 0, utf8Tmp, -1, wideTmp, 16384
-        invoke  WideCharToMultiByte, 0, 0, wideTmp, -1, bodyTmp, 32000, NULL, NULL
-
-        ; Format answer HTML to styled text in ansTmp
         lea     rsi, [bodyTmp]
         lea     rdi, [ansTmp]
+        mov     edx, 65000
         call    FormatHtmlToDetails
 
-        ; Append Answers Section to pDest
+        ; Append to pDest with strict bounds check!
         mov     rdi, [pDest]
-@@:     cmp     byte [rdi], 0
-        je      @f
+        mov     r12, [pEnd]
+.seek_end:
+        cmp     rdi, r12
+        jae     .exit_err
+        cmp     byte [rdi], 0
+        je      .at_end
         inc     rdi
-        jmp     @b
-@@:     lea     rsi, [szSectionAnswers]
-        call    StrCatRdi
-
-        ; If accepted, append accepted banner
+        jmp     .seek_end
+.at_end:
+        lea     rsi, [szSectionAnswers]
+        call    StrCatLim
         test    ebx, ebx
-        jz      .no_acc_banner
+        jz      @f
         lea     rsi, [szAcceptedBanner]
-        call    StrCatRdi
-.no_acc_banner:
-        ; Append Answer Header
+        call    StrCatLim
+@@:
         lea     rsi, [szAnsHdrP1]
-        call    StrCatRdi
+        call    StrCatLim
         mov     eax, [currScore]
-        call    AppendNumberRdi
+        call    AppendNumberLim
         lea     rsi, [szAnsHdrP2]
-        call    StrCatRdi
+        call    StrCatLim
         lea     rsi, [ansAuthorBuf]
-        call    StrCatRdi
+        call    StrCatLim
         lea     rsi, [szAnsHdrP3]
-        call    StrCatRdi
-
-        ; Append formatted answer body
+        call    StrCatLim
         lea     rsi, [ansTmp]
-        call    StrCatRdi
-
-        ; Append actions help
+        call    StrCatLim
         lea     rsi, [szActionsHelp]
-        call    StrCatRdi
-        ret
-
-.no_ans_body:
-.no_ans_items:
-        ret
-.net_err:
-        invoke  InternetCloseHandle, [hInternet]
+        call    StrCatLim
 .exit_err:
         ret
 endp
 
 ; ------------------------------------------------------------------------------
-; Convert Stack Overflow HTML into Styled ASCII Terminal Containers
-; Handles <pre><code>...</code></pre>, <code>, <p>, <br>, <li>, and HTML entities
+; Convert Stack Overflow HTML (already JSON-unescaped UTF-8) into RichEdit markup
+; RSI = src UTF-8 HTML, RDI = dst UTF-8 buffer, EDX = dst capacity (incl NUL)
+; Uses FasmXmlDecodeEntity from xml_fast.inc for entities + named HTML extras.
 ; ------------------------------------------------------------------------------
-FormatHtmlToDetails:
-        push    rbx rcx rdx rsi rdi
+proc FormatHtmlToDetails uses rbx rsi rdi r12 r13
+        local   entBuf:rb 16
+        local   entConsumed:QWORD
+        local   srcEnd:QWORD
+
         mov     [inCodeBlock], 0
+        lea     r12, [rdi + rdx - 16]
+
+        ; Compute srcLen -> srcEnd
+        push    rdi
+        mov     rdi, rsi
+        xor     eax, eax
+        mov     rcx, -1
+        repne   scasb
+        not     rcx
+        dec     rcx
+        pop     rdi
+        lea     rax, [rsi + rcx]
+        mov     [srcEnd], rax
 
 .loop:
-        lodsb
+        cmp     rdi, r12
+        jae     .done
+        cmp     rsi, [srcEnd]
+        jae     .done
+        movzx   eax, byte [rsi]
         test    al, al
         jz      .done
 
-        ; Check escape sequences from JSON: \" or \n
-        cmp     al, '\'
-        jne     .check_tag
-        mov     al, [rsi]
-        cmp     al, '"'
-        jne     @f
-        inc     rsi
-        mov     al, '"'
-        stosb
-        jmp     .loop
-@@:     cmp     al, 'n'
-        jne     @f
-        inc     rsi
-        cmp     [inCodeBlock], 1
-        jne     .json_nl_norm
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
-        mov     al, '|'
-        stosb
-        mov     al, ' '
-        stosb
-        jmp     .loop
-.json_nl_norm:
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
-        jmp     .loop
-@@:     cmp     al, 'r'
-        jne     .put_char
-        inc     rsi
-        jmp     .loop
-
-.check_tag:
         cmp     al, '<'
-        jne     .check_entity
+        je      .handle_tag
+        cmp     al, '&'
+        je      .handle_entity
+        cmp     al, 13
+        jne     .chk_nl
+        inc     rsi
+        jmp     .loop
+.chk_nl:
+        cmp     al, 10
+        jne     .put_byte
+        inc     rsi
+        call    .emit_nl
+        jmp     .loop
 
-        ; Check <pre><code>
+.put_byte:
+        mov     [rdi], al
+        inc     rdi
+        inc     rsi
+        jmp     .loop
+
+.emit_nl:
+        lea     rax, [rdi + 4]
+        cmp     rax, r12
+        ja      .enl_done
+        mov     byte [rdi], 13
+        mov     byte [rdi + 1], 10
+        add     rdi, 2
+        cmp     [inCodeBlock], 1
+        jne     .enl_done
+        mov     byte [rdi], '|'
+        mov     byte [rdi + 1], ' '
+        add     rdi, 2
+.enl_done:
+        retn
+
+.handle_tag:
+        inc     rsi                     ; skip '<'
+        ; <pre ...> (matches <pre> and <pre class="lang-...">)
         cmp     dword [rsi], 'pre>'
-        jne     .chk_end_pre
-        cmp     dword [rsi + 4], '<cod'
-        jne     .chk_end_pre
-        cmp     word [rsi + 8], 'e>'
-        jne     .chk_end_pre
-        add     rsi, 10
-        mov     [inCodeBlock], 1
-
-        push    rsi
-        lea     rsi, [szCodeBoxTop]
-        call    StrCatRdi
-        pop     rsi
-        jmp     .loop
-
-.chk_end_pre:
-        ; Check </code></pre>
-        cmp     dword [rsi], '/cod'
-        jne     .chk_code_inline
-        cmp     dword [rsi + 4], 'e></'
-        jne     .chk_code_inline
-        cmp     dword [rsi + 8], 'pre>'
-        jne     .chk_code_inline
-        add     rsi, 12
-        mov     [inCodeBlock], 0
-
-        push    rsi
-        lea     rsi, [szCodeBoxBottom]
-        call    StrCatRdi
-        pop     rsi
-        jmp     .loop
-
-.chk_code_inline:
-        ; Check <code> (inline code)
+        je      .open_pre
+        cmp     dword [rsi], 'pre '
+        je      .open_pre
+        ; </pre>
+        cmp     dword [rsi], '/pre'
+        je      .close_pre
+        ; <code ...>
         cmp     dword [rsi], 'code'
         jne     .chk_end_code
         cmp     byte [rsi + 4], '>'
-        jne     .chk_end_code
-        add     rsi, 5
-        mov     al, '['
-        stosb
-        jmp     .loop
-
+        je      .open_code
+        cmp     byte [rsi + 4], ' '
+        je      .open_code
+        jmp     .skip_tag
 .chk_end_code:
-        ; Check </code>
         cmp     dword [rsi], '/cod'
         jne     .chk_br
         cmp     word [rsi + 4], 'e>'
-        jne     .chk_br
+        jne     .skip_tag
         add     rsi, 6
-        mov     al, ']'
-        stosb
+        cmp     [inCodeBlock], 1
+        je      .loop
+        mov     byte [rdi], ']'
+        inc     rdi
         jmp     .loop
-
 .chk_br:
         cmp     word [rsi], 'br'
         jne     .chk_p
-.skip_br:
-        lodsb
-        cmp     al, '>'
-        jne     .skip_br
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
+        call    .skip_to_gt
+        call    .emit_nl
         jmp     .loop
-
 .chk_p:
-        cmp     byte [rsi], 'p'
+        cmp     word [rsi], 'p>'
+        je      .emit_p
+        cmp     word [rsi], 'p '
         je      .emit_p
         cmp     word [rsi], '/p'
         je      .emit_p
-        jmp     .chk_li
-.emit_p:
-        lodsb
-        cmp     al, '>'
-        jne     .emit_p
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
-        jmp     .loop
-
-.chk_li:
+        cmp     word [rsi], 'h1'
+        je      .emit_p
+        cmp     word [rsi], 'h2'
+        je      .emit_p
+        cmp     word [rsi], 'h3'
+        je      .emit_p
+        cmp     word [rsi], 'h4'
+        je      .emit_p
+        cmp     word [rsi], '/h'
+        je      .emit_p
         cmp     word [rsi], 'li'
-        jne     .skip_generic_tag
-        add     rsi, 3
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
-        mov     al, ' '
-        stosb
-        mov     al, ' '
-        stosb
-        mov     al, '*'
-        stosb
-        mov     al, ' '
-        stosb
+        jne     .chk_bq
+        call    .skip_to_gt
+        call    .emit_nl
+        lea     rax, [rdi + 4]
+        cmp     rax, r12
+        ja      .loop
+        mov     dword [rdi], '  * '
+        add     rdi, 4
+        jmp     .loop
+.chk_bq:
+        cmp     dword [rsi], 'bloc'
+        jne     .skip_tag
+        call    .skip_to_gt
+        call    .emit_nl
+        lea     rax, [rdi + 2]
+        cmp     rax, r12
+        ja      .loop
+        mov     word [rdi], '> '
+        add     rdi, 2
         jmp     .loop
 
-.skip_generic_tag:
-.skip_tag_loop:
-        lodsb
-        test    al, al
-        jz      .done
-        cmp     al, '>'
-        jne     .skip_tag_loop
-        jmp     .loop
-
-.check_entity:
-        cmp     al, '&'
-        jne     .check_newline
-
-        ; Check &quot;
-        cmp     dword [rsi], 'quot'
-        jne     .chk_apos_ent
-        cmp     byte [rsi + 4], ';'
-        jne     .put_char
+.open_pre:
+        call    .skip_to_gt
+        ; If immediately followed by <code ...>, consume it too
+        cmp     byte [rsi], '<'
+        jne     @f
+        cmp     dword [rsi + 1], 'code'
+        jne     @f
         add     rsi, 5
-        mov     al, '"'
-        stosb
+        call    .skip_to_gt
+@@:
+        mov     [inCodeBlock], 1
+        push    rsi
+        lea     rsi, [szCodeBoxTop]
+        call    StrCatLim
+        pop     rsi
         jmp     .loop
 
-.chk_apos_ent:
-        ; Check &#39;
-        cmp     dword [rsi], '#39;'
-        jne     .chk_amp_ent
-        add     rsi, 4
-        mov     al, "'"
-        stosb
+.close_pre:
+        call    .skip_to_gt
+        mov     [inCodeBlock], 0
+        push    rsi
+        lea     rsi, [szCodeBoxBottom]
+        call    StrCatLim
+        pop     rsi
         jmp     .loop
 
-.chk_amp_ent:
-        ; Check &amp;
-        cmp     dword [rsi], 'amp;'
-        jne     .chk_lt_ent
-        add     rsi, 4
-        mov     al, '&'
-        stosb
-        jmp     .loop
-
-.chk_lt_ent:
-        ; Check &lt;
-        cmp     word [rsi], 'lt'
-        jne     .chk_gt_ent
-        cmp     byte [rsi + 2], ';'
-        jne     .chk_gt_ent
-        add     rsi, 3
-        mov     al, '<'
-        stosb
-        jmp     .loop
-
-.chk_gt_ent:
-        ; Check &gt;
-        cmp     word [rsi], 'gt'
-        jne     .put_char
-        cmp     byte [rsi + 2], ';'
-        jne     .put_char
-        add     rsi, 3
-        mov     al, '>'
-        stosb
-        jmp     .loop
-
-.check_newline:
-        cmp     al, 10
-        jne     .put_char
+.open_code:
+        call    .skip_to_gt
         cmp     [inCodeBlock], 1
-        jne     .norm_nl
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
-        mov     al, '|'
-        stosb
-        mov     al, ' '
-        stosb
-        jmp     .loop
-.norm_nl:
-        mov     al, 13
-        stosb
-        mov     al, 10
-        stosb
+        je      .loop
+        mov     byte [rdi], '['
+        inc     rdi
         jmp     .loop
 
-.put_char:
-        stosb
+.emit_p:
+        call    .skip_to_gt
+        call    .emit_nl
+        jmp     .loop
+
+.skip_tag:
+        call    .skip_to_gt
+        jmp     .loop
+
+.skip_to_gt:
+        cmp     rsi, [srcEnd]
+        jae     .stgt_done
+        lodsb
+        cmp     al, '>'
+        jne     .skip_to_gt
+.stgt_done:
+        retn
+
+.handle_entity:
+        mov     [entConsumed], 0
+        mov     rdx, [srcEnd]
+        sub     rdx, rsi
+        ; Try sdk xml_fast.inc FasmXmlDecodeEntity first (&amp; &lt; &gt; &quot; &apos; &#DDD; &#xHHH;)
+        mov     rcx, rsi
+        lea     r8, [entBuf]
+        lea     r9, [entConsumed]
+        sub     rsp, 32
+        call    FasmXmlDecodeEntity
+        add     rsp, 32
+        cmp     [entConsumed], 1
+        ja      .emit_ent_buf
+        ; Extra common HTML named entities (&nbsp; &mdash; &ndash; &hellip; &laquo; &raquo;)
+        cmp     rdx, 6
+        jb      .ent_raw
+        cmp     dword [rsi + 1], 'nbsp'
+        jne     @f
+        cmp     byte [rsi + 5], ';'
+        jne     @f
+        add     rsi, 6
+        mov     byte [rdi], ' '
+        inc     rdi
+        jmp     .loop
+@@:
+        cmp     rdx, 7
+        jb      .ent_raw
+        cmp     dword [rsi + 1], 'laqu'
+        jne     @f
+        cmp     word [rsi + 5], 'o;'
+        jne     @f
+        add     rsi, 7
+        mov     word [rdi], 0ABC2h      ; UTF-8 «
+        add     rdi, 2
+        jmp     .loop
+@@:
+        cmp     dword [rsi + 1], 'raqu'
+        jne     @f
+        cmp     word [rsi + 5], 'o;'
+        jne     @f
+        add     rsi, 7
+        mov     word [rdi], 0BBC2h      ; UTF-8 »
+        add     rdi, 2
+        jmp     .loop
+@@:
+        cmp     dword [rsi + 1], 'ndas'
+        jne     @f
+        cmp     word [rsi + 5], 'h;'
+        jne     @f
+        add     rsi, 7
+        mov     byte [rdi], '-'
+        inc     rdi
+        jmp     .loop
+@@:
+        cmp     dword [rsi + 1], 'mdas'
+        jne     .ent_raw
+        cmp     word [rsi + 5], 'h;'
+        jne     .ent_raw
+        add     rsi, 7
+        mov     byte [rdi], 0E2h
+        mov     byte [rdi + 1], 80h
+        mov     byte [rdi + 2], 94h     ; UTF-8 —
+        add     rdi, 3
+        jmp     .loop
+
+.emit_ent_buf:
+        mov     ecx, eax
+        lea     r13, [entBuf]
+        lea     rax, [rdi + rcx]
+        cmp     rax, r12
+        ja      .done
+.eeb_copy:
+        test    ecx, ecx
+        jz      .eeb_done
+        mov     al, [r13]
+        mov     [rdi], al
+        inc     r13
+        inc     rdi
+        dec     ecx
+        jmp     .eeb_copy
+.eeb_done:
+        add     rsi, [entConsumed]
+        jmp     .loop
+
+.ent_raw:
+        mov     byte [rdi], '&'
+        inc     rdi
+        inc     rsi
         jmp     .loop
 
 .done:
         mov     byte [rdi], 0
-        pop     rdi rsi rdx rcx rbx
         ret
+endp
 
 ; ------------------------------------------------------------------------------
-; JSON Helper: Find Substring (rsi = haystack, rdi = needle), returns rax = ptr
+; In-place UTF-8 HTML Entity Decoder (uses fasm-modern-sdk xml_fast.inc)
+; RSI = pointer to NUL-terminated UTF-8 string
+; ------------------------------------------------------------------------------
+proc DecodeHtmlEntities uses rbx rsi rdi r12
+        local   entBuf:rb 16
+        local   entConsumed:QWORD
+        local   srcEnd:QWORD
+
+        mov     rdi, rsi
+        push    rdi
+        xor     eax, eax
+        mov     rcx, -1
+        repne   scasb
+        not     rcx
+        dec     rcx
+        pop     rdi
+        lea     rax, [rsi + rcx]
+        mov     [srcEnd], rax
+
+.dhe_loop:
+        cmp     rsi, [srcEnd]
+        jae     .dhe_done
+        mov     al, [rsi]
+        test    al, al
+        jz      .dhe_done
+        cmp     al, '&'
+        jne     .dhe_put
+        mov     [entConsumed], 0
+        mov     rdx, [srcEnd]
+        sub     rdx, rsi
+        mov     rcx, rsi
+        lea     r8, [entBuf]
+        lea     r9, [entConsumed]
+        sub     rsp, 32
+        call    FasmXmlDecodeEntity
+        add     rsp, 32
+        cmp     [entConsumed], 1
+        ja      .dhe_emit
+        ; Common named HTML entities (&nbsp; &mdash; &ndash; &laquo; &raquo;)
+        cmp     rdx, 6
+        jb      .dhe_put
+        cmp     dword [rsi + 1], 'nbsp'
+        jne     @f
+        cmp     byte [rsi + 5], ';'
+        jne     @f
+        add     rsi, 6
+        mov     byte [rdi], ' '
+        inc     rdi
+        jmp     .dhe_loop
+@@:
+        cmp     rdx, 7
+        jb      .dhe_put
+        cmp     dword [rsi + 1], 'laqu'
+        jne     @f
+        cmp     word [rsi + 5], 'o;'
+        jne     @f
+        add     rsi, 7
+        mov     word [rdi], 0ABC2h
+        add     rdi, 2
+        jmp     .dhe_loop
+@@:
+        cmp     dword [rsi + 1], 'raqu'
+        jne     @f
+        cmp     word [rsi + 5], 'o;'
+        jne     @f
+        add     rsi, 7
+        mov     word [rdi], 0BBC2h
+        add     rdi, 2
+        jmp     .dhe_loop
+@@:
+        cmp     dword [rsi + 1], 'ndas'
+        jne     @f
+        cmp     word [rsi + 5], 'h;'
+        jne     @f
+        add     rsi, 7
+        mov     byte [rdi], '-'
+        inc     rdi
+        jmp     .dhe_loop
+@@:
+        cmp     dword [rsi + 1], 'mdas'
+        jne     .dhe_put
+        cmp     word [rsi + 5], 'h;'
+        jne     .dhe_put
+        add     rsi, 7
+        mov     byte [rdi], 0E2h
+        mov     byte [rdi + 1], 80h
+        mov     byte [rdi + 2], 94h
+        add     rdi, 3
+        jmp     .dhe_loop
+.dhe_put:
+        mov     al, [rsi]
+        mov     [rdi], al
+        inc     rdi
+        inc     rsi
+        jmp     .dhe_loop
+.dhe_emit:
+        mov     ecx, eax
+        lea     rbx, [entBuf]
+.dhe_ec:
+        test    ecx, ecx
+        jz      .dhe_ed
+        mov     al, [rbx]
+        mov     [rdi], al
+        inc     rbx
+        inc     rdi
+        dec     ecx
+        jmp     .dhe_ec
+.dhe_ed:
+        add     rsi, [entConsumed]
+        jmp     .dhe_loop
+.dhe_done:
+        mov     byte [rdi], 0
+        ret
+endp
+
+; ------------------------------------------------------------------------------
+; Substring Search Helpers (ASCII & UTF-8 Cyrillic case-insensitive!)
 ; ------------------------------------------------------------------------------
 FindSubStr:
         push    rbx rdx
@@ -1117,13 +1415,8 @@ FindSubStr:
         pop     rdx rbx
         ret
 
-; ------------------------------------------------------------------------------
-; Case-Insensitive Substring Search (rsi = haystack, rdi = needle)
-; Supports English ASCII and Russian CP1251!
-; Returns: rax = match pointer, or 0 if not found
-; ------------------------------------------------------------------------------
 FindSubStrI:
-        push    rbx rdx r8 r9
+        push    rbx rcx rdx r8 r9
         mov     rax, rsi
 .outer:
         cmp     byte [rax], 0
@@ -1138,39 +1431,102 @@ FindSubStrI:
         test    r9b, r9b
         jz      .not_found
 
+        ; Handle 2-byte UTF-8 Cyrillic uppercase: D0 90..AF -> D0 B0..BF / D1 80..8F, D0 81 -> D1 91
+        cmp     r8b, 0D0h
+        jne     .chk_ascii_r8
+        movzx   ecx, byte [rdx + 1]
+        cmp     cl, 81h
+        je      .fold_yo_r8
+        cmp     cl, 90h
+        jb      .chk_ascii_r8
+        cmp     cl, 0AFh
+        ja      .chk_ascii_r8
+        cmp     r9b, 0D0h
+        je      .cmp_d0_pair
+        cmp     r9b, 0D1h
+        je      .cmp_d1_pair
+        jmp     .next_char
+.fold_yo_r8:
+        cmp     r9b, 0D0h
+        jne     @f
+        cmp     byte [rbx + 1], 81h
+        je      .adv2
+        jmp     .next_char
+@@:     cmp     r9b, 0D1h
+        jne     .next_char
+        cmp     byte [rbx + 1], 91h
+        je      .adv2
+        jmp     .next_char
+.cmp_d0_pair:
+        movzx   r9d, byte [rbx + 1]
+        cmp     r9b, cl
+        je      .adv2
+        mov     r8d, ecx
+        add     r8d, 20h
+        cmp     r9d, r8d
+        je      .adv2
+        jmp     .next_char
+.cmp_d1_pair:
+        cmp     cl, 0A0h
+        jb      .next_char
+        movzx   r9d, byte [rbx + 1]
+        mov     r8d, ecx
+        sub     r8d, 20h
+        cmp     r9d, r8d
+        je      .adv2
+        jmp     .next_char
+.adv2:
+        add     rbx, 2
+        add     rdx, 2
+        jmp     .inner
+
+.chk_ascii_r8:
+        ; Also match lowercase needle against uppercase haystack for Cyrillic D0 90..AF / D0 81
+        cmp     r9b, 0D0h
+        jne     .ascii_cmp
+        movzx   ecx, byte [rbx + 1]
+        cmp     cl, 81h
+        jne     @f
+        cmp     r8b, 0D1h
+        jne     .ascii_cmp
+        cmp     byte [rdx + 1], 91h
+        je      .adv2
+        jmp     .next_char
+@@:     cmp     cl, 90h
+        jb      .ascii_cmp
+        cmp     cl, 0AFh
+        ja      .ascii_cmp
+        cmp     r8b, 0D0h
+        jne     @f
+        movzx   r8d, byte [rdx + 1]
+        mov     r9d, ecx
+        add     r9d, 20h
+        cmp     r8d, r9d
+        je      .adv2
+        jmp     .next_char
+@@:     cmp     r8b, 0D1h
+        jne     .ascii_cmp
+        cmp     cl, 0A0h
+        jb      .next_char
+        movzx   r8d, byte [rdx + 1]
+        mov     r9d, ecx
+        sub     r9d, 20h
+        cmp     r8d, r9d
+        je      .adv2
+        jmp     .next_char
+
+.ascii_cmp:
         cmp     r8b, 'A'
         jb      @f
         cmp     r8b, 'Z'
-        jbe     .fold_r8
-@@:     cmp     r8b, 0C0h
-        jb      @f
-        cmp     r8b, 0DFh
-        jbe     .fold_r8
-@@:     cmp     r8b, 0A8h
-        jne     .check_r9
-        mov     r8b, 0B8h
-        jmp     .check_r9
-.fold_r8:
+        ja      @f
         add     r8b, 20h
-
-.check_r9:
-        cmp     r9b, 'A'
+@@:     cmp     r9b, 'A'
         jb      @f
         cmp     r9b, 'Z'
-        jbe     .fold_r9
-@@:     cmp     r9b, 0C0h
-        jb      @f
-        cmp     r9b, 0DFh
-        jbe     .fold_r9
-@@:     cmp     r9b, 0A8h
-        jne     .compare
-        mov     r9b, 0B8h
-        jmp     .compare
-.fold_r9:
+        ja      @f
         add     r9b, 20h
-
-.compare:
-        cmp     r8b, r9b
+@@:     cmp     r8b, r9b
         jne     .next_char
         inc     rbx
         inc     rdx
@@ -1179,124 +1535,107 @@ FindSubStrI:
 .next_char:
         inc     rax
         jmp     .outer
-
 .found:
-        pop     r9 r8 rdx rbx
+        pop     r9 r8 rdx rcx rbx
         ret
-
 .not_found:
         xor     rax, rax
-        pop     r9 r8 rdx rbx
+        pop     r9 r8 rdx rcx rbx
         ret
 
-; ------------------------------------------------------------------------------
-; JSON Helper: Parse Integer Number from rsi into eax (supports negative numbers)
-; ------------------------------------------------------------------------------
-ParseIntNumber:
-        push    rbx
+StrEqual:
+        push    rsi rdi
+.se_loop:
+        mov     al, [rsi]
+        cmp     al, [rdi]
+        jne     .se_no
+        test    al, al
+        jz      .se_yes
+        inc     rsi
+        inc     rdi
+        jmp     .se_loop
+.se_yes:
+        mov     eax, 1
+        pop     rdi rsi
+        ret
+.se_no:
         xor     eax, eax
-        xor     ebx, ebx
-.skip_ws:
-        cmp     byte [rsi], ' '
-        jne     .chk_neg
-        inc     rsi
-        jmp     .skip_ws
-.chk_neg:
-        cmp     byte [rsi], '-'
-        jne     .read_digits
-        mov     ebx, 1
-        inc     rsi
-.read_digits:
-        movzx   edx, byte [rsi]
-        cmp     dl, '0'
-        jb      .done_digits
-        cmp     dl, '9'
-        ja      .done_digits
-        sub     dl, '0'
-        imul    eax, 10
-        add     eax, edx
-        inc     rsi
-        jmp     .read_digits
-.done_digits:
-        test    ebx, ebx
-        jz      .num_ret
-        neg     eax
-.num_ret:
-        pop     rbx
+        pop     rdi rsi
         ret
 
 ; ------------------------------------------------------------------------------
-; Decode HTML entities
+; Bounds-checked String Utilities
 ; ------------------------------------------------------------------------------
-DecodeHtmlEntities:
-        push    rsi rdi rax
-        mov     rdi, rsi
-.scan:
+; RSI = src, RDI = dst, EDX = dstCap (including NUL)
+StrCopyBound:
+        push    rax rcx rdx rsi rdi
+        test    edx, edx
+        jz      .scb_done
+        dec     edx
+.scb_loop:
+        test    edx, edx
+        jz      .scb_end
         lodsb
         test    al, al
-        jz      .done
-        cmp     al, '&'
-        jne     .put
-
-        cmp     dword [rsi], 'quot'
-        jne     .chk_apos
-        cmp     byte [rsi + 4], ';'
-        jne     .put
-        add     rsi, 5
-        mov     al, '"'
-        jmp     .put
-
-.chk_apos:
-        cmp     dword [rsi], 'apos'
-        jne     .chk_39
-        cmp     byte [rsi + 4], ';'
-        jne     .put
-        add     rsi, 5
-        mov     al, "'"
-        jmp     .put
-
-.chk_39:
-        cmp     dword [rsi], '#39;'
-        jne     .chk_amp
-        add     rsi, 4
-        mov     al, "'"
-        jmp     .put
-
-.chk_amp:
-        cmp     dword [rsi], 'amp;'
-        jne     .chk_lt
-        add     rsi, 4
-        mov     al, '&'
-        jmp     .put
-
-.chk_lt:
-        cmp     word [rsi], 'lt'
-        jne     .chk_gt
-        cmp     byte [rsi + 2], ';'
-        jne     .chk_gt
-        add     rsi, 3
-        mov     al, '<'
-        jmp     .put
-
-.chk_gt:
-        cmp     word [rsi], 'gt'
-        jne     .put
-        cmp     byte [rsi + 2], ';'
-        jne     .put
-        add     rsi, 3
-        mov     al, '>'
-
-.put:
+        jz      .scb_end
         stosb
-        jmp     .scan
-.done:
-        stosb
-        pop     rax rdi rsi
+        dec     edx
+        jmp     .scb_loop
+.scb_end:
+        mov     byte [rdi], 0
+.scb_done:
+        pop     rdi rsi rdx rcx rax
         ret
 
-; ------------------------------------------------------------------------------
-; String Utilities
-; ------------------------------------------------------------------------------
+; Append RSI onto cursor RDI, never writing past R12 (reserves NUL byte).
+StrCatLim:
+        push    rax
+.scl_loop:
+        cmp     rdi, r12
+        jae     .scl_end
+        lodsb
+        test    al, al
+        jz      .scl_end
+        stosb
+        jmp     .scl_loop
+.scl_end:
+        mov     byte [rdi], 0
+        pop     rax
+        ret
+
+; Format signed 32-bit EAX into cursor RDI (bounded by R12).
+AppendNumberLim:
+        push    rax rbx rcx rdx rsi
+        push    rdi
+        lea     rdi, [numBuf]
+        mov     ebx, 10
+        xor     ecx, ecx
+        test    eax, eax
+        jns     .anl_div
+        mov     byte [rdi], '-'
+        inc     rdi
+        neg     eax
+.anl_div:
+        xor     edx, edx
+        div     ebx
+        push    rdx
+        inc     ecx
+        test    eax, eax
+        jnz     .anl_div
+.anl_pop:
+        pop     rdx
+        add     dl, '0'
+        mov     [rdi], dl
+        inc     rdi
+        loop    .anl_pop
+        mov     byte [rdi], 0
+        pop     rdi
+        lea     rsi, [numBuf]
+        call    StrCatLim
+        pop     rsi rdx rcx rbx rax
+        ret
+
+; Legacy helpers still called by ui.inc formatting routines
 StrCopy:
         push    rax
 .loop:  lodsb
@@ -1322,28 +1661,16 @@ StrCat:
         pop     rax
         ret
 
-StrCatRdi:
-        push    rax
-.loop:  lodsb
-        stosb
-        test    al, al
-        jnz     .loop
-        dec     rdi
-        pop     rax
-        ret
-
 AppendNumber:
         push    rax rbx rcx rdx rsi rdi
         lea     rdi, [numBuf]
         mov     ebx, 10
         xor     ecx, ecx
-
         test    eax, eax
         jns     .loop_div
         mov     byte [rdi], '-'
         inc     rdi
         neg     eax
-
 .loop_div:
         xor     edx, edx
         div     ebx
@@ -1359,45 +1686,8 @@ AppendNumber:
         loop    .loop_pop
         mov     byte [rdi], 0
         pop     rdi rsi rdx rcx rbx rax
-
         push    rsi
         lea     rsi, [numBuf]
         call    StrCat
         pop     rsi
-        ret
-
-AppendNumberRdi:
-        push    rax rbx rcx rdx rsi
-        push    rdi
-        lea     rdi, [numBuf]
-        mov     ebx, 10
-        xor     ecx, ecx
-
-        test    eax, eax
-        jns     .loop_div
-        mov     byte [rdi], '-'
-        inc     rdi
-        neg     eax
-
-.loop_div:
-        xor     edx, edx
-        div     ebx
-        push    rdx
-        inc     ecx
-        test    eax, eax
-        jnz     .loop_div
-.loop_pop:
-        pop     rdx
-        add     dl, '0'
-        mov     [rdi], dl
-        inc     rdi
-        loop    .loop_pop
-        mov     byte [rdi], 0
-
-        pop     rdi
-        push    rsi
-        lea     rsi, [numBuf]
-        call    StrCatRdi
-        pop     rsi
-        pop     rsi rdx rcx rbx rax
         ret

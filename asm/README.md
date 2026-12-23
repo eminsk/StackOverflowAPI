@@ -1,67 +1,49 @@
-# ⚡ Stack Overflow Search Pro (FASM x64 Edition)
+# ⚡ Stack Overflow Search Pro (FASM x64 + fasm-modern-sdk Edition)
 
-Высокопроизводительный, легковесный нативный клиент для поиска по **Stack Overflow** и **ru.stackoverflow**, написанный на чистом ассемблере **x86-64** для **Flat Assembler (FASM)** с поддержкой **прямого живого поиска через официальный StackExchange API v2.3**.
-
----
-
-## 🌟 Ключевые возможности
-
-- **Реальный живой поиск через интернет (Live API Search)**:
-  - Прямое HTTPS-соединение через `WININET.DLL` к `https://api.stackexchange.com/2.3/search/advanced`.
-  - Автоматическое переключение эндпоинтов:
-    - Вкладка **English (SO)** ➔ `site=stackoverflow`
-    - Вкладка **Russian (RU)** ➔ `site=ru.stackoverflow`
-  - Быстрый встроенный JSON-парсер на ассемблере:
-    - Извлечение `title`, `score`, `answer_count`, `view_count`, `is_answered`, `display_name`, `link`, `question_id`, `quota_remaining`.
-    - Декодирование HTML-сущностей (`&#39;`, `&quot;`, `&amp;`, `&lt;`, `&gt;`).
-    - Автоматическая трансляция UTF-8 в кодовую страницу Windows (CP1251) через Win32 API (`MultiByteToWideChar` + `WideCharToMultiByte`).
-  - Учёт квоты запросов: отображение оставшегося лимита в статусной строке (`API Quota: 275/300`).
-  - Офлайн-режим: при отсутствии сети автоматически загружается встроенная база проверенных решений.
-
-- **Современный Fluent Dark UI в стиле `copyprintwindows` и `screenvideo`**:
-  - Все кнопки с флагом `BS_OWNERDRAW` и ручной отрисовкой через `WM_DRAWITEM` и `RoundRect`.
-  - Оранжевый бейдж `[ SO ]` с логотипом и яркий заголовок `Search Pro`.
-  - Быстрые однокликовые теги: `python`, `javascript`, `asyncio`, `fastapi`, `rust`, `c++`, `docker`.
-  - Сегментированные вкладки (**Pill Tabs**) с подсветкой активного раздела Stack Overflow Orange (`#F48024`).
-  - Высококонтрастный блок деталей: тёмный фон `#111622` с кристально-белым шрифтом **Consolas** (`#FCF8F8`).
-
-- **Действия в один клик (1-Click Productivity)**:
-  - `[ Copy Question ]` — копирование полного описания и метаданных в буфер обмена Windows.
-  - `[ Copy Solution ]` — копирование ссылки / кода решения в буфер обмена.
-  - `[ Save Bookmark ]` — сохранение выбранного вопроса в локальный файл `bookmarks.txt`.
-  - `[ Browser ]` — открытие оригинальной страницы в браузере по умолчанию.
+Высокопроизводительный нативный клиент для поиска по **Stack Overflow** и **ru.stackoverflow**, написанный на чистом ассемблере **x86-64** для **Flat Assembler (FASM)** поверх библиотек **`fasm-modern-sdk`**.
 
 ---
 
-## 📁 Структура проекта
+## 🌟 Архитектура и ключевые возможности
 
-```
-C:\proekts\StackOverflowAPI\asm\
-├── stackoverflow.asm      # Главный исходный код FASM x64 (Live HTTPS API + Owner-Drawn UI)
-├── manifest.xml           # Манифест Common-Controls 6.0 + PerMonitorV2 High DPI
-├── build.bat              # Скрипт сборки через C:\asm\hdd\FASM.EXE
-├── run.bat                # Скрипт быстрого запуска приложения
-├── StackOverflowSearch.exe# Скомпилированный PE64 бинарник (28 KB)
-└── README.md              # Документация проекта
-```
+- **Полная интеграция с `fasm-modern-sdk` (без `C:\asm\hdd`)**:
+  - `net_https.inc` (`HttpGetEx`, `HttpMaybeGunzip`): HTTP/HTTPS через WinINet с таймаутами, проверкой HTTP-кода ответа (`200`, `429` и др.) и автоматической распаковкой `gzip` (`INTERNET_OPTION_HTTP_DECODING` + резервная распаковка по сигнатуре `1F 8B`).
+  - `zlib_fast.inc` (`FasmZlibInflateGzip`): чистая FASM-реализация RFC 1952 (gzip) и RFC 1951 (DEFLATE) без CRT/DLL.
+  - `json_fast.inc` (`JsonFindKey`, `JsonArrayFirst`, `JsonArrayNext`, `JsonGetStr`, `JsonGetInt`, `JsonGetBool`, `JsonCopyStrVal`): потокобезопасный depth-aware парсер JSON с декодированием `\uXXXX` и суррогатных пар UTF-16 → UTF-8 (вложенный `owner.link` не перетирает `link` вопроса, а `"score":` внутри `body` игнорируется).
+  - `xml_fast.inc` (`FasmXmlDecodeEntity`): декодирование HTML/XML-сущностей (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#DDD;`, `&#xHHH;`, а также `&nbsp;`, `&mdash;`, `&ndash;`, `&laquo;`, `&raquo;`).
+  - `ui_fluent.inc` и `syntax_color.inc`: тёмная Fluent-палитра и цвета подсветки кода.
+
+- **Защита дневной квоты API StackExchange**:
+  - При запуске загружается локальная офлайн-база (0 HTTP-запросов).
+  - Учёт `quota_remaining` / `quota_max` и поля `backoff` (при получении `backoff` повторные запросы блокируются до истечения паузы).
+  - Кэширование последнего запроса (`lastQueryBuf`, `lastTab`), чтобы повторный клик не расходовал квоту.
+  - Переменная окружения `SO_API_BASE` позволяет направлять клиент на локальный mock-сервер (`http://127.0.0.1:PORT/2.3`) для тестирования без обращений к `api.stackexchange.com`.
+
+- **Сквозной UTF-8 / Unicode**:
+  - Запрос читается через `GetWindowTextW` → UTF-8.
+  - Карточки вопросов рисуются через `DrawTextW`, детали — в `RichEdit50W` (`CP_UTF8`), буфер обмена — `CF_UNICODETEXT`.
+  - Вкладка `Bookmarks` реально разбирает структурированные записи `bookmarks.txt` (`===SO_BM_ENTRY===`) с защитой от дубликатов.
+
+- **Синхронизация и безопасность**:
+  - Все строковые операции и запись ответов в `LIVE_QUESTION.szDetails` (32 КБ) выполняются с проверкой границ (`StrCopyBound` / `StrCatLim` / `AppendNumberLim`).
+  - Буферы ответа расширены в `.bss` (512 КБ сырой ответ + 1 МБ распакованный JSON, 0 байт на диске).
+  - Исправлена утечка `hFontBadge` в `WM_DESTROY` и добавлена проверка `NULL` в `WM_DRAWITEM`.
 
 ---
 
-## 🛠️ Сборка и запуск
+## 🛠️ Сборка
 
-### Быстрая сборка через Batch:
 ```cmd
 cd C:\proekts\StackOverflowAPI\asm
 build.bat
 ```
 
-### Прямая компиляция через FASM:
-```cmd
-C:\asm\hdd\FASM.EXE stackoverflow.asm StackOverflowSearch.exe
-```
+Скрипт использует `fasm-modern-sdk` (`C:\proekts\fasm-modern-sdk`, либо относительный путь при сборке из `fasm-modern-sdk\examples\StackOverflowSearchPro`).
 
-### Запуск:
-```cmd
-run.bat
-```
-или дважды кликните по `StackOverflowSearch.exe`.
+## 🧪 Офлайн-тестирование (без запросов к `api.stackexchange.com`)
+
+Поддерживаются переменные окружения (активируются только при заданном `SO_DUMP_OUT`):
+- `SO_API_BASE` — базовый URL API (например, `http://127.0.0.1:PORT/2.3`);
+- `SO_TEST_SITE` — `ru` или `en`;
+- `SO_TEST_QUERY` — поисковый запрос (UTF-16/UTF-8);
+- `SO_DUMP_OUT` — путь к файлу отчёта, после записи которого клиент завершается с кодом `0`.

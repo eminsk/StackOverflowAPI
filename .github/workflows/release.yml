@@ -15,14 +15,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify Native FASM Binary
+      - name: Checkout FASM Modern SDK
+        uses: actions/checkout@v4
+        with:
+          repository: eminsk/fasm-modern-sdk
+          ref: v1.73.36-sdk.3
+          path: fasm-modern-sdk
+
+      - name: Build Native FASM Binary
         shell: cmd
         run: |
-          if not exist "asm\StackOverflowSearch.exe" (
-            echo Native executable not found in asm/
-            exit /b 1
-          )
-          echo Found Native FASM Binary: asm\StackOverflowSearch.exe
+          set "FASM_SDK=%CD%\fasm-modern-sdk"
+          set "INCLUDE=%FASM_SDK%\include\core;%FASM_SDK%\include"
+          "%FASM_SDK%\bin\fasm.exe" asm\stackoverflow.asm asm\StackOverflowSearch.exe
+          if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+          dir asm\StackOverflowSearch.exe
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
